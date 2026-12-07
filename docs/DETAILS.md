@@ -1654,8 +1654,8 @@ Strata itself: [MIT](../LICENSE). The model files are not part of it; their lice
   #2615 (@uppet), and the rewind choice and sending while answering from issues #3823 and #4004 (@xvcezrqpbxtpzblrt).
 - The experimental speed projection's vector (`data/experimental-speed-projection/`): Qwen Community License 1.0, made from the model's
   activations (see its README).
-- The proof-of-concept block cache (`--block-cache`): [PolyCache](https://github.com/Bloodis94/PolyCache), vendored in
-  `engine/third_party/polycache`. **Its licence is not chosen yet** (see its `UPSTREAM.md`).
+- The proof-of-concept block cache (`--block-cache`): [PolyCache](https://github.com/Bloodis94/PolyCache) (MIT), vendored in
+  `engine/third_party/polycache` (see its `LICENSE` and `UPSTREAM.md`).
 
 ---
 

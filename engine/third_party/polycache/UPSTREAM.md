@@ -4,36 +4,39 @@ The cache behind `strata --serve --block-cache DIR` (`src/program/block_track.hp
 named by a hash chain over the tokens and a compatibility key, in two tiers (RAM, least recently used out first, and append-only segment
 files on disk written by a thread of its own). `KvCacheProvider` (`src/kv_cache_provider.hpp`) is the whole contract: token ids, the rows
 as opaque bytes and the key. No engine type crosses it, and no recurrent state goes through it; the engine keeps those in its own
-checkpoints.
+checkpoints. `prefetch()` brings to RAM, on the cache's own thread, the blocks most likely needed after a given block (its child used most
+recently, then that block's, and so on).
 
-pin: 0689cf1f43be6de7a5cd926b72db003037bcfbda
+pin: 523c5a0975ef01e670f5df290322db687b6c6788 (tag `v0.1.0-poc`)
 
-Upstream: https://github.com/Bloodis94/PolyCache (the `src/` folder at that commit; Mon Dec 7 2026). There are no Strata edits: the three
-files below are byte-identical to the pin (LF line ends).
+Upstream: https://github.com/Bloodis94/PolyCache (the `src/` folder and `LICENSE` at that commit; Mon Dec 7 2026). There are no Strata
+edits: the four files below are byte-identical to the pin (LF line ends).
 
-**Licence: not chosen yet.** The PolyCache author has not picked a licence (its README says "Da decidere", to be decided), so there is no
-`LICENSE` beside this file. This has to be settled, and a `LICENSE` added here, before this folder can ship in a release or be merged.
+Licence: MIT, Copyright (c) 2026 Alessandro Pirastru, in `LICENSE` beside this file (a copy of PolyCache's `LICENSE`).
 
 ## What is here and what is not
 
 - **Here:** `src/kv_cache_provider.hpp` (the contract), `src/block_cache.hpp` and `src/block_cache.cpp` (the two-tier block tree,
-  `make_block_cache`). The `strata` target of `cmake/strata_gpu_engine.cmake` compiles `block_cache.cpp` and puts `src/` on its include
-  path; it does so on Linux only, because the disk tier calls Linux I/O (`pread` / `pwrite`, `fdatasync`, `posix_fadvise`, the
+  `make_block_cache`), `LICENSE`. The `strata` target of `cmake/strata_gpu_engine.cmake` compiles `block_cache.cpp` and puts `src/` on its
+  include path; it does so on Linux only, because the disk tier calls Linux I/O (`pread` / `pwrite`, `fdatasync`, `posix_fadvise`, the
   `ioprio_set` and `gettid` system calls). A build for another system (Windows, the Metal build) compiles without it and refuses
   `--block-cache` at start.
-- **Not here:** PolyCache's `CMakeLists.txt`, `README.md`, `tests/` (`block_cache_test.cpp` runs without a GPU) and
-  `src/block_resume.hpp` (the engine-side resume logic as a library; this engine has its own in `src/program/block_track.hpp`).
+- **Not here:** `src/block_resume.hpp` (PolyCache's engine-side resume logic, `BlockResume`, written for another engine's session
+  interface). The `strata` engine does not use it: `src/program/block_track.hpp` (`BlockTrack`) is its own glue between the serve loop
+  and `KvCacheProvider`. Also not here: PolyCache's `CMakeLists.txt`, `README.md` and `tests/` (`block_cache_test.cpp` and
+  `block_resume_test.cpp` run without a GPU).
 
 ## Updating
 
-Copy the three files from a newer PolyCache commit unchanged, set the pin above to that commit and refresh the hashes below
-(`sha256sum src/*`). `tools/check_vendored.py` does not read this manifest: its list of vendored trees is fixed.
+Copy the four files from a newer PolyCache commit unchanged, set the pin above to that commit and refresh the hashes below
+(`sha256sum LICENSE src/*`). `tools/check_vendored.py` does not read this manifest: its list of vendored trees is fixed.
 
 <!-- vendored-files:begin -->
 ```
 # kind sha256 upstream-sha256 path (relative to third_party/polycache)
-upstream 364d5a7074220e54a007d35a45ecaa7ce5f414eb38bb53d88486a3bda9e0a3a9 364d5a7074220e54a007d35a45ecaa7ce5f414eb38bb53d88486a3bda9e0a3a9 src/block_cache.cpp
-upstream c15af4b286bdb28fe19098f0e56b3b57d6aa0582b5a42311d7dd56dc362f45c0 c15af4b286bdb28fe19098f0e56b3b57d6aa0582b5a42311d7dd56dc362f45c0 src/block_cache.hpp
-upstream e96a0b9129c2840c58d8c3102606e2e7449a3da89a0a668b0d839d731a9b0038 e96a0b9129c2840c58d8c3102606e2e7449a3da89a0a668b0d839d731a9b0038 src/kv_cache_provider.hpp
+upstream f928997b0c311828dfb352409e467c6eea6fc770a458022f571273846ba22e73 f928997b0c311828dfb352409e467c6eea6fc770a458022f571273846ba22e73 LICENSE
+upstream d71a04bc45357ae4879b252cc0f569013d4cbd3acd608bc4b0ee8c54fd807b8e d71a04bc45357ae4879b252cc0f569013d4cbd3acd608bc4b0ee8c54fd807b8e src/block_cache.cpp
+upstream cbee7e10e63a1d79fd167d1cdc7ca337fe07263f0b9205dec53c42efa7df0ba2 cbee7e10e63a1d79fd167d1cdc7ca337fe07263f0b9205dec53c42efa7df0ba2 src/block_cache.hpp
+upstream f0f2ee62c24a71c43f114b8ff5dca3e4af7402ddd5a363df4434105ab43398a2 f0f2ee62c24a71c43f114b8ff5dca3e4af7402ddd5a363df4434105ab43398a2 src/kv_cache_provider.hpp
 ```
 <!-- vendored-files:end -->
