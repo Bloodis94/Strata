@@ -959,11 +959,52 @@ The engine log has one `strata serve: block cache: way=...` line per request: ho
 `anchor`, `replay` or `fresh`), the blocks loaded and the time it took. A prompt with pictures, a request with the control
 vector off (`cvec=0`) or with another looped mode than the start-up one reads as before, without blocks. With
 `--block-prefetch-tokens` the line also says how many blocks were asked for and how many prefetches have brought from
-disk so far. The prefetch is implemented and tested in PolyCache without a GPU; it is not measured in an engine yet.
+disk so far. The prefetch is measured once (below).
 
-Measured with the same code in PolyStrata (a fork of Strata), not in this tree: Qwen3.8-Flash-Next on one Tesla V100-SXM2
-16 GB. A 12.5K-token prompt that came back after another conversation read in 0.7-0.95 s instead of 9-13 s (an anchor:
-96-97 blocks loaded in 117-147 ms). A replay read 193-195 tokens instead of 12K.
+**Measured on 2026-12-07: classic conversation cache against block cache.** Qwen4-35B-A3B UD-Q3_K_XL, the `q4_lite` build of
+this branch, one Tesla V100-SXM2 16 GB, 98 GB of RAM, a virtual hard disk. The same arguments in both arms (`--kv int8
+--kv-resident 8192 --max-context 262144 --spec 4 --lookup-max-t 8 --ple-io ram --expert-cache auto`, `--batch 3`). Classic: no
+`--block-cache`, so the conversation cache takes 8192 MiB of RAM for up to 4 parked conversations, with its SSD tier.
+Block cache: `--block-cache-mib 8192`, with `--block-cache-disk-mib 0` in RAM, or `16384` on the disk for the restart rows.
+One run of each request; the classic arm, the restart rows and the fresh prompts ran on the build just before the resume rule
+above, which takes the same way on those requests.
+
+| Case | Classic cache | Block cache |
+| --- | --- | --- |
+| A recorded Claude Code session sent again (43 requests, the 43 again, 16 more taking turns; each answer cut at 8 tokens): tokens read, prompt time | 432,409 tokens, 312.8 s | 214,544 tokens, 126.3 s |
+| The second pass of the 43 requests: tokens read, prompt time, slowest first token | 151,920, 129.2 s, 24.66 s | 7,928, 23.4 s, 0.84 s |
+| A 12K-token document with another question (a branch) | 12,072 tokens read, 4,515.7 ms | 168 tokens read, 436.5 ms |
+| After a restart, a conversation's last turn of 30,217 tokens | 30,217 tokens read, 10,640.3 ms | 136 tokens read, 1,220.8 ms (235 blocks from the disk in 849.8 ms) |
+| After a restart, a last turn of 20,362 tokens | 20,362 tokens read, 7,286.2 ms | 137 tokens read, 770.6 ms |
+| Three conversations taking turns (12K, 20K and 30K tokens) | 19-22 tokens a turn | 19-22 tokens a turn; one turn read 265 (a replay) |
+| The live conversation continued with about 20 tokens | 155 tokens read, 273.4 ms | 23 tokens read, 255.3 ms |
+| The same 16K-token prompt again | 5 tokens read, 25.2 ms | 197 tokens read, 533.6 ms |
+
+- **A short request, then a long one the cache holds** (after a restart on the disk tier: a conversation's first turn of 8,059
+  tokens again, a 3 s pause, then its second turn of 24,148 tokens): 212 tokens read, 1,026.1 ms (187 blocks from the disk in
+  487.9 ms). With `--block-prefetch-tokens 8192`: 212 tokens read, 751.7 ms (the same blocks in 209.7 ms; the prefetch had
+  brought 64 of them to RAM during the pause). Measured once.
+- **Expert slots in VRAM: the same in both arms**: 6,345 slots (9.31 GiB), 883 MiB of VRAM free with everything loaded. Both
+  caches use host RAM only.
+- **Prefill and decode: no difference.** Fresh prompts, median of 3 runs, classic / block, decode: 4K 93.5 / 101.1, 16K 90.6 /
+  94.9, 32K 96.6 / 94.7, 64K 99.8 / 86.6, 128K 93.8 / 86.5 tok/s. The runs of one arm differ by up to 31 tok/s (lookup drafting
+  accepts a different number of tokens per text), and the ranges of the two arms overlap at every size. Prefill medians differ
+  by 0.2-1.3% (128K: 2,658.7 / 2,685.1 tok/s).
+- **The classic cache writes to its SSD tier in the background**, here a hard disk: 31 writes of 1.8-26.3 s while the next
+  requests ran, and 8 reads back of up to 19.4 s. The block cache in RAM (`--block-cache-disk-mib 0`) writes nothing to disk.
+
+Limits seen in these runs:
+
+- The same prompt sent again reads 197 tokens (a replay) where the classic cache reads 5.
+- The blocks of a request are written after its answer (`DONE`), on the thread that serves requests: about 1.1-1.2 ms a block,
+  up to 1,165.7 ms after a fresh 128K-token prompt. A request that arrives then waits for it.
+- "After a restart" means the block files were dropped from the system's file cache; the virtual disk below may still have
+  held them, so a really cold disk can be slower.
+- Only the CUDA build ran. The HIP build was not compiled; the Intel (SYCL) and Mac (Metal) builds have no block cache.
+
+Earlier reference, from PolyStrata (a fork of Strata) with the same block cache code: Qwen3.8-Flash-Next on one Tesla
+V100-SXM2 16 GB. A 12.5K-token prompt that came back after another conversation read in 0.7-0.95 s instead of 9-13 s (an
+anchor: 96-97 blocks loaded in 117-147 ms). A replay read 193-195 tokens instead of 12K.
 
 ### Session files (disk)
 
