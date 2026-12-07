@@ -1,25 +1,28 @@
 #pragma once
-// --block-cache for the `strata` engine (Qwen3.8 Flash-Next): PolyCache's tree of 128-token blocks in place of parking
-// whole conversations.  What a sequence leaves splits as the conversation cache says (generate.cpp): the POSITIONAL
-// state (each QSA layer's K/V and indexer pooled rows, the draft layer's K/V) is what a block holds - 32 pages of 4
-// cells of each layer, byte ranges of the identity layout (conversation_kv_range_save / _load); the RUNNING state
-// (GDN recurrences and conv histories, the indexer tails, the PLE history) is a conversation checkpoint.
+// --block-cache for the `strata` engine's serve loop (generate.cpp: the Qwen3.8-Flash-Next geometry and the others it is
+// built for, Qwen4 with q4_lite among them): PolyCache's tree of 128-token blocks in place of parking whole
+// conversations.  What a sequence leaves splits as the conversation cache says: the POSITIONAL state (each QSA layer's
+// K/V and indexer pooled rows, the draft layer's K/V) is what a block holds - kGrain / page cells of each layer, byte
+// ranges of the identity layout (conversation_kv_range_save / _load); the RUNNING state (GDN recurrences and conv
+// histories, the indexer tails, the PLE history) is a conversation checkpoint.
 //
-// A request resumes from what reads fewest tokens:
-//   - the live session, when the prompt starts with it (n - live tokens read; it wins a tie: nothing is loaded);
-//   - an anchor: a checkpoint kept at the end of an earlier answer whose tokens the prompt starts with, with the pages
-//     of its part block; the blocks below it come from the cache (n - at tokens read);
-//   - replay: r = 128 x the blocks the cache has (at most n - 1), s = r - K rounded down to a block; the blocks below
-//     s come from the cache, the running state is empty at s, and the prompt is read from s (n - s tokens read; the K
-//     tokens [s, r) are read again: their rows are recomputed, from a rebuilt state).
-// For an anchor or a replay the positional cells below the resume point are loaded here (over the live session's,
-// when there is one), and the resume point goes into the serve loop's checkpoint chain (`checks`) as a checkpoint,
-// which the loop then restores and reads on from, as for any of its own.  After the answer the whole blocks the cache
-// does not have go to it, and the end becomes an anchor.
+// Where a request's prompt is read from is block_way::choose()'s decision (include/strata/program/block_way.hpp): an
+// exact state (the live session, the serve loop's deepest checkpoint, an idle --batch slot, an anchor - a checkpoint kept
+// at the end of an earlier answer with the pages of its part block) or, when it reads more than K + 128 tokens fewer,
+// a replay (the blocks below s from the cache, the running state at s rebuilt from empty, the K tokens [s, r) read
+// again).  For an anchor or a replay the positional cells below the resume point are loaded here - above the live
+// session's whole blocks when there is a live session - and the resume point goes into the serve loop's checkpoint
+// chain (`checks`) as a checkpoint, which the loop then restores and reads on from, as for any of its own.  After the
+// answer the whole blocks the cache does not have go to it, and the end becomes an anchor.
+//
+// approx_from_ is where the rows of the serve loop's current history (the live session and its chain) start to come
+// from a rebuilt state (-1: none); every block put from or past it carries kFromReplay.  It changes only with the way a
+// request takes, in resume(), and on a failure or a mode switch (drop()).
 #include "block_cache.hpp"   // third_party/polycache/src, on the strata target's include path
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/session.hpp"
+#include "strata/program/block_way.hpp"
 
 #include <cuda_runtime.h>
 
@@ -38,7 +41,9 @@ public:
     static constexpr int64_t kGrain = 128;
 
     struct Report {
-        const char* way = "live";   // live (the serve loop's own), slot (an idle --batch slot's), anchor, replay, fresh
+        // block_way's name of the way taken (live, checkpoint, slot, anchor, replay, fresh), or why the request did not
+        // ask the cache (skip-pictures, skip-mode); "slot" too for a --batch slot's commit (commit_from)
+        const char* way = "fresh";
         int64_t n = 0, at = 0, s = 0, r = 0, blocks = 0, from_disk = 0;
         double match_ms = 0, load_ms = 0, put_ms = 0, anchor_ms = 0;
         size_t put = 0, put_replay = 0;
@@ -65,51 +70,80 @@ public:
     /// continuation used most recently) go to RAM on the cache's own thread.  0 (the default): none asked.
     void set_prefetch_blocks(size_t n) { prefetch_blocks_ = n; }
 
-    /// Before the serve loop picks where a request goes on from.  live: what the session holds (live_ok: valid).
-    /// When an anchor or a replay reads fewer tokens than the live session (or there is none), loads the cells below the
-    /// resume point and returns the checkpoint to put into the loop's chain (ids = the prompt's first `at` tokens); the
-    /// caller then drops the live session.  false: nothing to do (the loop goes on from live, or from an idle --batch
-    /// slot, or reads from 0).  On an error the session is in an unknown state: the caller drops live and reads from 0.
-    bool resume(const std::vector<int32_t>& ids, const std::vector<int32_t>& live, bool live_ok,
-                core::ConversationCheckpoint& out, std::string& error, int64_t other = 0) {
+    /// Every request starts here: its report line (say()) describes this request only.  n: the prompt's tokens.
+    void begin(int64_t n) {
         rep_ = Report{};
-        rep_.n = (int64_t) ids.size();
-        const int64_t n = rep_.n, cap = std::max<int64_t>(0, n - 1);
-        // the live session's length when the prompt goes on from it, else -1
-        const int64_t at_live = live_ok && live.size() <= ids.size() && std::equal(live.begin(), live.end(), ids.begin()) &&
-                                        (int64_t) live.size() <= cap ? (int64_t) live.size() : -1;
+        rep_.n = n;
+    }
+    /// The request does not ask the cache (`why`: skip-pictures, skip-mode); the serve loop picks on its own.
+    void skip(const char* why) { rep_.way = why; }
+
+    /// What the serve loop holds besides the live session, for the prompt of this request: the deepest checkpoint of its
+    /// chain the prompt starts with, and the longest start of the prompt an idle --batch slot holds (with where that
+    /// slot's rows from a rebuilt state start, -1: none).  -1: none.
+    struct Held {
+        int64_t checkpoint = -1;
+        int64_t slot = -1, slot_approx = -1;
+    };
+
+    /// Before the serve loop picks where a request goes on from (after begin()).  live: what the session holds
+    /// (live_ok: valid).  The way is block_way::choose()'s: an exact state (live, checkpoint, slot, anchor) unless a
+    /// replay reads more than K + 128 tokens fewer.  For an anchor or a replay the cells below the resume point are loaded
+    /// (only the blocks above what the live session holds, when there is one) and the checkpoint to put into the loop's
+    /// chain is returned (ids = the prompt's first `at` tokens); the caller then drops the live session and its chain.
+    /// false: the loop goes on from live, its checkpoint or the slot, or reads from 0.  On an error the session is in an
+    /// unknown state: the caller drops live and reads from 0.
+    bool resume(const std::vector<int32_t>& ids, const std::vector<int32_t>& live, bool live_ok, const Held& held,
+                core::ConversationCheckpoint& out, std::string& error) {
+        const int64_t n = (int64_t) ids.size(), cap = std::max<int64_t>(0, n - 1);
+        rep_.n = n;
+        block_way::Inputs in;
+        in.n = n;
+        in.grain = kGrain;
+        in.replay = k_;
+        in.live = live_ok && live.size() <= ids.size() && std::equal(live.begin(), live.end(), ids.begin()) ?
+                  (int64_t) live.size() : -1;
+        in.checkpoint = held.checkpoint;
+        in.slot = held.slot;
         const auto t0 = Clock::now();   // (chain and match read metadata only: no rows move before a way is picked)
         const std::vector<kvc::BlockId> chain = cache_->chain(ids.data(), (size_t) n);
-        const int64_t blocks = (int64_t) cache_->match(ids.data(), (size_t) n);
+        in.blocks = (int64_t) cache_->match(ids.data(), (size_t) n);
         rep_.match_ms = ms_since(t0);
-        const int64_t r = std::min(blocks * kGrain, cap / kGrain * kGrain);
-        const int64_t s = std::max<int64_t>(0, (r - k_) / kGrain * kGrain);
-        const int64_t cost_replay = n - s;
         // the furthest anchor the prompt starts with whose blocks below are cached
         Anchor* best = nullptr;
         for (Anchor& a : anchors_) {
             const int64_t at = (int64_t) a.ck.ids.size();
-            if (at > cap || at / kGrain > blocks || !std::equal(a.ck.ids.begin(), a.ck.ids.end(), ids.begin())) continue;
+            if (at > cap || at / kGrain > in.blocks || !std::equal(a.ck.ids.begin(), a.ck.ids.end(), ids.begin())) continue;
             if (!best || at > (int64_t) best->ck.ids.size()) best = &a;
         }
-        // the cache's resume point: the anchor when it reads no more tokens than the replay, else s (0: fresh)
-        const int64_t ours = best && n - (int64_t) best->ck.ids.size() <= cost_replay ? (int64_t) best->ck.ids.size() : s;
-        if (at_live >= 0 && at_live >= ours) {   // the live session reads no more tokens than the cache: nothing to load
-            rep_.way = "live";
-            rep_.at = at_live;
+        in.anchor = best ? (int64_t) best->ck.ids.size() : -1;
+        const block_way::Choice c = block_way::choose(in);
+        rep_.way = block_way::name(c.way);
+        rep_.at = c.at;
+        switch (c.way) {
+        case block_way::Way::Live:
+            return false;   // (the live session's rows from a rebuilt state stay where they start)
+        case block_way::Way::Checkpoint:
+            // the checkpoint is a state of the live session's own history: from a rebuilt state when it lies at or past
+            // where those rows start
+            if (approx_from_ > c.at) approx_from_ = -1;
             return false;
-        }
-        // --batch: an idle slot that holds `other` tokens of this prompt is copied back by the serve loop; the blocks
-        // are loaded only where they reach further
-        if (other > 0 && ours <= other) {
-            rep_.way = "slot";
-            rep_.at = other;
+        case block_way::Way::Slot:
+            approx_from_ = held.slot_approx;
             return false;
+        case block_way::Way::Fresh:
+            approx_from_ = -1;
+            return false;
+        case block_way::Way::Anchor:
+        case block_way::Way::Replay:
+            break;
         }
+        // the live session's whole blocks already hold the prompt's rows below them: only the blocks above are loaded
+        const int64_t from = in.live > 0 ? in.live / kGrain : 0;
         const auto t1 = Clock::now();
-        if (best && n - (int64_t) best->ck.ids.size() <= cost_replay) {
-            const int64_t at = (int64_t) best->ck.ids.size(), j = at / kGrain;
-            if (!load_blocks(chain, j, error)) return fail();
+        if (c.way == block_way::Way::Anchor) {
+            const int64_t at = c.at, j = at / kGrain;
+            if (!load_blocks(chain, from, j, error)) return fail();
             if (!load_part(j * kGrain, best->part, error)) return fail();
             if (!refresh(at, error)) return fail();
             core::conversation_checkpoint_join(best->ck.gdn.data());   // (STRATA_CKPT_ASYNC: its GDN bytes landed)
@@ -117,17 +151,13 @@ public:
             out.dev_tag = 0;  // (no VRAM copy of its state goes with the copy)
             best->used = ++clock_;
             approx_from_ = best->approx;
-            rep_.way = "anchor", rep_.at = at, rep_.blocks = j;
-        } else if (s > 0) {
-            if (!load_blocks(chain, s / kGrain, error)) return fail();
-            if (!refresh(s, error)) return fail();
-            if (!zero_checkpoint(out, ids, s, error)) return fail();
-            approx_from_ = s;   // the rows from s on come from a rebuilt state
-            rep_.way = "replay", rep_.at = s, rep_.s = s, rep_.r = r, rep_.blocks = s / kGrain;
+            rep_.blocks = j - std::min(from, j);
         } else {
-            rep_.way = "fresh";
-            approx_from_ = -1;
-            return false;
+            if (!load_blocks(chain, from, c.s / kGrain, error)) return fail();
+            if (!refresh(c.s, error)) return fail();
+            if (!zero_checkpoint(out, ids, c.s, error)) return fail();
+            approx_from_ = c.s;   // the rows from s on come from a rebuilt state
+            rep_.s = c.s, rep_.r = c.r, rep_.blocks = c.s / kGrain - std::min(from, c.s / kGrain);
         }
         rep_.load_ms = ms_since(t1);
         return true;
@@ -210,7 +240,8 @@ public:
     /// where the main session's rows from a rebuilt state start (-1: none), for the slot it is copied to
     int64_t approx() const { return approx_from_; }
 
-    /// The live session is no more (an error, a flush): its rows from a rebuilt state are forgotten with it.
+    /// The serve loop's history is dropped and the prompt is read from token 0 (resume() failed, or a mode switch): no
+    /// rows of the new history come from a rebuilt state.
     void drop() { approx_from_ = -1; }
 
     void say(double prompt_ms) const { say_line(prompt_ms); }
@@ -274,15 +305,15 @@ private:
         if (draft_ && !core::conversation_kv_range_load(*draft_, *g_, first, count, false, src + at, error)) return false;
         return true;
     }
-    /// blocks [0, j) from the cache into the cells
-    bool load_blocks(const std::vector<kvc::BlockId>& chain, int64_t j, std::string& error) {
-        if (j <= 0) return true;
+    /// blocks [from, j) from the cache into the cells
+    bool load_blocks(const std::vector<kvc::BlockId>& chain, int64_t from, int64_t j, std::string& error) {
+        if (j <= from) return true;
         if (cudaDeviceSynchronize() != cudaSuccess) { error = "device synchronize"; return false; }
-        const std::vector<kvc::BlockId> want(chain.begin(), chain.begin() + j);
+        const std::vector<kvc::BlockId> want(chain.begin() + from, chain.begin() + j);
         const uint64_t disk0 = cache_->stats().fetch_disk;
         const std::shared_ptr<kvc::Fetch> f = cache_->fetch(want);
-        for (int64_t i = 0; i < j; ++i) {
-            kvc::Rows rows = f->wait((size_t) i);
+        for (int64_t i = from; i < j; ++i) {
+            kvc::Rows rows = f->wait((size_t) (i - from));
             if (!rows) { error = "a block left the cache"; return false; }
             if (!load_pages(i * kGrain / page(), kGrain / page(), rows->data(), error)) return false;
         }
