@@ -7,7 +7,9 @@ as opaque bytes and the key. No engine type crosses it, and no recurrent state g
 checkpoints. `prefetch()` brings to RAM, on the cache's own thread, the blocks most likely needed after a given block (its child used most
 recently, then that block's, and so on).
 
-pin: 523c5a0975ef01e670f5df290322db687b6c6788 (tag `v0.1.0-poc`)
+pin: 523c5a0975ef01e670f5df290322db687b6c6788
+
+Tag: `v0.1.0-poc`.
 
 Upstream: https://github.com/Bloodis94/PolyCache (the `src/` folder and `LICENSE` at that commit; Mon Dec 7 2026). There are no Strata
 edits: the four files below are byte-identical to the pin (LF line ends).
@@ -29,7 +31,8 @@ Licence: MIT, Copyright (c) 2026 Alessandro Pirastru, in `LICENSE` beside this f
 ## Updating
 
 Copy the four files from a newer PolyCache commit unchanged, set the pin above to that commit and refresh the hashes below
-(`sha256sum LICENSE src/*`). `tools/check_vendored.py` does not read this manifest: its list of vendored trees is fixed.
+(`sha256sum LICENSE src/*`). `python tools/check_vendored.py` verifies the list below (no `--upstream` check: that option takes a
+llama.cpp tree).
 
 <!-- vendored-files:begin -->
 ```

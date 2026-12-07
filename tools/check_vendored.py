@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify engine/third_party/strata-ggml, strata-gguf-py and stb against their manifests (UPSTREAM.md).   python tools/check_vendored.py [--upstream <llama.cpp dir>]
+"""Verify engine/third_party/strata-ggml, strata-gguf-py, stb and polycache against their manifests (UPSTREAM.md).   python tools/check_vendored.py [--upstream <llama.cpp dir>]
 
 The vendored ggml / ggml-cuda sources are frozen at the llama.cpp commit named in UPSTREAM.md.  The manifest lists every file with its
 kind and sha256 (text files are hashed with LF line ends, so a Windows checkout agrees with a Linux one):
@@ -13,7 +13,8 @@ kind and sha256 (text files are hashed with LF line ends, so a Windows checkout 
   patched    the same, with additions (checked here: every line of the counterpart is still there, in order; only lines were added)
 
 Checks: every listed file exists and has the listed hash; no file of the tree is missing from the list; the pin equals
-engine/third_party/ggml/VERSION.txt; the LICENSE is there; every `edited` row names its upstream hash.  With --upstream <dir> the upstream
+engine/third_party/ggml/VERSION.txt (the llama.cpp trees; engine/third_party/polycache is pinned to a PolyCache commit of its own and
+has no --upstream check); the LICENSE is there; every `edited` row names its upstream hash.  With --upstream <dir> the upstream
 hashes are also checked against that checkout (the files at the pin, e.g. `git archive` of the commit): `upstream` rows must equal the file
 there, `edited` rows must carry its hash.  Standard library only.  Exit 0 clean, 1 on any problem.
 """
@@ -96,12 +97,15 @@ def upstream_rel(rel, upmap):
     return rel
 
 
-def check_tree(root, tree_rel, upmap, upstream, problems):
-    """Check one vendored tree against its UPSTREAM.md; returns the one-line summary."""
+def check_tree(root, tree_rel, upmap, upstream, problems, llama_pin=True):
+    """Check one vendored tree against its UPSTREAM.md; returns the one-line summary.  llama_pin: the tree is pinned to the
+    llama.cpp commit of engine/third_party/ggml/VERSION.txt (False: a pin of its own, and `upstream` is not its tree)."""
     tree = os.path.join(root, tree_rel)
     rows, pin = parse(os.path.join(tree, "UPSTREAM.md"))
+    if not llama_pin:
+        upstream = None
     ver = os.path.join(root, "engine", "third_party", "ggml", "VERSION.txt")
-    if os.path.exists(ver):
+    if llama_pin and os.path.exists(ver):
         vpin = open(ver, encoding="utf-8").read().split()[0]
         if vpin != pin:
             problems.append("%s: pin %s in UPSTREAM.md differs from engine/third_party/ggml/VERSION.txt (%s)" % (tree_rel, pin, vpin))
@@ -164,7 +168,8 @@ def main(argv=None):
     problems = []
     summary = [check_tree(a.root, TREE, None, a.upstream, problems),
                check_tree(a.root, os.path.join("engine", "third_party", "strata-gguf-py"), GGUF_PY_MAP, a.upstream, problems),
-               check_tree(a.root, os.path.join("engine", "third_party", "stb"), STB_MAP, a.upstream, problems)]
+               check_tree(a.root, os.path.join("engine", "third_party", "stb"), STB_MAP, a.upstream, problems),
+               check_tree(a.root, os.path.join("engine", "third_party", "polycache"), (), None, problems, llama_pin=False)]
     for p in problems:
         print("check_vendored: " + p)
     if problems:

@@ -4,7 +4,7 @@
 `ensure()` is called by package_engine.py for every package: each bundled shared library (.so, .so.N, .dll, .dylib) must match a rule in RULES, and the notice file the rule names
 is copied from tools/packaging/notices/ into the package's licenses/ (when the build did not already put one there, as collect_libs.py does for distribution libraries and the
 Intel oneAPI runtime).  A library with no rule, or whose notice source does not exist, stops the packaging: nothing is shipped without its licence text.  Every package also gets
-licenses/strata-static-components.txt (third-party code compiled into the engine programs: the Zstandard decoder, stb_image).
+licenses/strata-static-components.txt (third-party code compiled into the engine programs: the Zstandard decoder, stb_image, PolyCache).
 
     python tools/packaging/lib_notices.py check PACKAGE_OR_STAGE_FOLDER      # exit 1 when a bundled library has no notice in <folder>/licenses/ (an existing package, read only)
 """
