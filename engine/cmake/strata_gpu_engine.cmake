@@ -570,6 +570,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+  # --block-cache (src/program/block_track.hpp, proof of concept): PolyCache's tree of 128-token K/V blocks, vendored in
+  # third_party/polycache.  Its disk tier calls Linux I/O (pread / pwrite, fdatasync, posix_fadvise, ioprio_set), so a Linux build
+  # compiles it in (STRATA_BLOCK_CACHE) and any other build refuses the flag at start.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(strata PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/polycache/src/block_cache.cpp)
+    target_include_directories(strata PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/polycache/src)
+    target_compile_definitions(strata PRIVATE STRATA_BLOCK_CACHE=1)
+  endif()
   if(WIN32 AND STRATA_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
     # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the
