@@ -5,15 +5,17 @@
 // cells of each layer, byte ranges of the identity layout (conversation_kv_range_save / _load); the RUNNING state
 // (GDN recurrences and conv histories, the indexer tails, the PLE history) is a conversation checkpoint.
 //
-// A request that does not go on from the live session resumes from what reads fewest tokens:
+// A request resumes from what reads fewest tokens:
+//   - the live session, when the prompt starts with it (n - live tokens read; it wins a tie: nothing is loaded);
 //   - an anchor: a checkpoint kept at the end of an earlier answer whose tokens the prompt starts with, with the pages
-//     of its part block; the blocks below it come from the cache;
+//     of its part block; the blocks below it come from the cache (n - at tokens read);
 //   - replay: r = 128 x the blocks the cache has (at most n - 1), s = r - K rounded down to a block; the blocks below
-//     s come from the cache, the running state is empty at s, and the prompt is read from s (the K tokens [s, r) are
-//     read again: their rows are recomputed, from a rebuilt state).
-// Either way the positional cells below the resume point are loaded here, and the resume point goes into the serve
-// loop's checkpoint chain (`checks`) as a checkpoint, which the loop then restores and reads on from, as for any of
-// its own.  After the answer the whole blocks the cache does not have go to it, and the end becomes an anchor.
+//     s come from the cache, the running state is empty at s, and the prompt is read from s (n - s tokens read; the K
+//     tokens [s, r) are read again: their rows are recomputed, from a rebuilt state).
+// For an anchor or a replay the positional cells below the resume point are loaded here (over the live session's,
+// when there is one), and the resume point goes into the serve loop's checkpoint chain (`checks`) as a checkpoint,
+// which the loop then restores and reads on from, as for any of its own.  After the answer the whole blocks the cache
+// does not have go to it, and the end becomes an anchor.
 #include "block_cache.hpp"   // third_party/polycache/src, on the strata target's include path
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_snapshot.hpp"
@@ -64,21 +66,19 @@ public:
     void set_prefetch_blocks(size_t n) { prefetch_blocks_ = n; }
 
     /// Before the serve loop picks where a request goes on from.  live: what the session holds (live_ok: valid).
-    /// When the prompt does not start with it, loads the cells below the resume point and returns the checkpoint to put
-    /// into the loop's chain (ids = the prompt's first `at` tokens); false: nothing to do (the loop goes on from live,
-    /// or reads from 0).  On an error the session is in an unknown state: the caller drops live and reads from 0.
+    /// When an anchor or a replay reads fewer tokens than the live session (or there is none), loads the cells below the
+    /// resume point and returns the checkpoint to put into the loop's chain (ids = the prompt's first `at` tokens); the
+    /// caller then drops the live session.  false: nothing to do (the loop goes on from live, or from an idle --batch
+    /// slot, or reads from 0).  On an error the session is in an unknown state: the caller drops live and reads from 0.
     bool resume(const std::vector<int32_t>& ids, const std::vector<int32_t>& live, bool live_ok,
                 core::ConversationCheckpoint& out, std::string& error, int64_t other = 0) {
         rep_ = Report{};
         rep_.n = (int64_t) ids.size();
         const int64_t n = rep_.n, cap = std::max<int64_t>(0, n - 1);
-        if (live_ok && live.size() <= ids.size() && std::equal(live.begin(), live.end(), ids.begin()) &&
-            (int64_t) live.size() <= cap) {
-            rep_.way = "live";
-            rep_.at = (int64_t) live.size();
-            return false;
-        }
-        const auto t0 = Clock::now();
+        // the live session's length when the prompt goes on from it, else -1
+        const int64_t at_live = live_ok && live.size() <= ids.size() && std::equal(live.begin(), live.end(), ids.begin()) &&
+                                        (int64_t) live.size() <= cap ? (int64_t) live.size() : -1;
+        const auto t0 = Clock::now();   // (chain and match read metadata only: no rows move before a way is picked)
         const std::vector<kvc::BlockId> chain = cache_->chain(ids.data(), (size_t) n);
         const int64_t blocks = (int64_t) cache_->match(ids.data(), (size_t) n);
         rep_.match_ms = ms_since(t0);
@@ -92,9 +92,15 @@ public:
             if (at > cap || at / kGrain > blocks || !std::equal(a.ck.ids.begin(), a.ck.ids.end(), ids.begin())) continue;
             if (!best || at > (int64_t) best->ck.ids.size()) best = &a;
         }
+        // the cache's resume point: the anchor when it reads no more tokens than the replay, else s (0: fresh)
+        const int64_t ours = best && n - (int64_t) best->ck.ids.size() <= cost_replay ? (int64_t) best->ck.ids.size() : s;
+        if (at_live >= 0 && at_live >= ours) {   // the live session reads no more tokens than the cache: nothing to load
+            rep_.way = "live";
+            rep_.at = at_live;
+            return false;
+        }
         // --batch: an idle slot that holds `other` tokens of this prompt is copied back by the serve loop; the blocks
         // are loaded only where they reach further
-        const int64_t ours = best && n - (int64_t) best->ck.ids.size() <= cost_replay ? (int64_t) best->ck.ids.size() : s;
         if (other > 0 && ours <= other) {
             rep_.way = "slot";
             rep_.at = other;
