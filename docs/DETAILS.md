@@ -935,12 +935,16 @@ total host RAM.
 in place of parking whole conversations. The cache is [PolyCache](../engine/third_party/polycache/UPSTREAM.md). A block is
 named by its own tokens and every token before them, so conversations that start the same way share their first blocks, and
 the blocks on disk are there again after a restart. The running state (the recurrent layers, the indexer tails, the PLE
-history) is not in a block. A prompt that does not continue the live session starts from whichever reads fewer tokens:
+history) is not in a block. A prompt starts from whichever of these reads the fewest tokens:
 
+- the **live session**, when the prompt continues what the engine holds. On a tie it wins: nothing is loaded.
 - an **anchor**: the state kept at the end of one of the last answers, when the prompt starts with that answer's tokens. The
   blocks below it come from the cache.
 - a **replay**: the blocks the cache has, less the last `--replay-tokens` tokens, which are read again from an empty running
   state. The state after them is rebuilt, not the exact one; blocks written from it are marked in the cache.
+
+So after a short request (a classifier, an earlier turn sent again) the next long prompt does not read again what the cache
+holds: its blocks are loaded in place of the live session.
 
 | Option | Effect |
 | --- | --- |
