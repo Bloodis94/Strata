@@ -926,6 +926,38 @@ unverified mappings, asynchronous snapshots and diagnostic captures use the orig
 if the image and working block cannot fit without an eviction. The block is temporary; it is not a limit on the engine's
 total host RAM.
 
+### Block cache (`--block-cache`, proof of concept, off by default)
+
+**This is a proof of concept, not a released feature.** It is in the Linux CUDA and HIP builds of `strata` only. Without
+`--block-cache` nothing changes. Any other build (Windows, Mac, Intel) stops at start when it is given.
+
+`--block-cache DIR` keeps the K/V of the prompts the engine has read as blocks of 128 tokens, in RAM and in `DIR` on disk,
+in place of parking whole conversations. The cache is [PolyCache](../engine/third_party/polycache/UPSTREAM.md). A block is
+named by its own tokens and every token before them, so conversations that start the same way share their first blocks, and
+the blocks on disk are there again after a restart. The running state (the recurrent layers, the indexer tails, the PLE
+history) is not in a block. A prompt that does not continue the live session starts from whichever reads fewer tokens:
+
+- an **anchor**: the state kept at the end of one of the last answers, when the prompt starts with that answer's tokens. The
+  blocks below it come from the cache.
+- a **replay**: the blocks the cache has, less the last `--replay-tokens` tokens, which are read again from an empty running
+  state. The state after them is rebuilt, not the exact one; blocks written from it are marked in the cache.
+
+| Option | Effect |
+| --- | --- |
+| `--block-cache DIR` | Turns the block cache on (with `--serve`). Parking conversations is off (`--conversation-cache-mib` becomes 0). Needs `--prompt-cache` above 0 and one GPU (no `--layer-split`); with `--batch`, no `--mtp`. Each model and setting gets its own folder inside `DIR`. |
+| `--block-cache-mib N` | RAM for blocks, default 8192. The block used least recently leaves RAM first and stays on disk. |
+| `--block-cache-disk-mib N` | Disk for blocks, default 8192. Past it, new blocks stay in RAM only. |
+| `--replay-tokens K` | Tokens read again on a replay, default 128. |
+| `--block-states N` | Anchors kept, default 4. `0`: replays only. |
+
+The engine log has one `strata serve: block cache: way=...` line per request: how the prompt started (`live`, `slot`,
+`anchor`, `replay` or `fresh`), the blocks loaded and the time it took. A prompt with pictures, a request with the control
+vector off (`cvec=0`) or with another looped mode than the start-up one reads as before, without blocks.
+
+Measured with the same code in PolyStrata (a fork of Strata), not in this tree: Qwen3.8-Flash-Next on one Tesla V100-SXM2
+16 GB. A 12.5K-token prompt that came back after another conversation read in 0.7-0.95 s instead of 9-13 s (an anchor:
+96-97 blocks loaded in 117-147 ms). A replay read 193-195 tokens instead of 12K.
+
 ### Session files (disk)
 
 The conversation the engine holds can be saved to a file and restored later, also after a restart of the same engine version,
@@ -1649,6 +1681,8 @@ Strata itself: [MIT](../LICENSE). The model files are not part of it; their lice
   #2615 (@uppet), and the rewind choice and sending while answering from issues #3823 and #4004 (@xvcezrqpbxtpzblrt).
 - The experimental speed projection's vector (`data/experimental-speed-projection/`): Qwen Community License 1.0, made from the model's
   activations (see its README).
+- The proof-of-concept block cache (`--block-cache`): [PolyCache](https://github.com/Bloodis94/PolyCache), vendored in
+  `engine/third_party/polycache`. **Its licence is not chosen yet** (see its `UPSTREAM.md`).
 
 ---
 
