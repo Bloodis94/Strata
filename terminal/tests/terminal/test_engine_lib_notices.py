@@ -55,6 +55,7 @@ class Rules(unittest.TestCase):
         static = (n / lib_notices.STATIC).read_text(encoding="utf-8")
         self.assertIn("Zstandard", static)
         self.assertIn("stb_image", static)
+        self.assertIn("PolyCache", static)
 
     def test_no_notice_is_left_open_and_the_upstream_ones_name_their_source(self):
         n = lib_notices.NOTICES
