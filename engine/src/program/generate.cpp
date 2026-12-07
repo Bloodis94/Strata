@@ -132,6 +132,9 @@
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
+#if defined(STRATA_BLOCK_CACHE)
+#include "block_track.hpp"
+#endif
 #include "strata/program/split_rules.hpp"
 #include "strata/program/stage_reserve.hpp"
 #include "strata/program/split_walk.hpp"
@@ -838,6 +841,9 @@ struct Options {
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
+    std::string block_dir;             ///< --block-cache DIR: PolyCache's tree of 128-token blocks (block_track.hpp)
+    int64_t block_mib = 8192, block_disk_mib = 8192, replay_tokens = 128;
+    int block_states = 4;              ///< --block-states: anchors (running states at the end of answers) kept
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -1269,6 +1275,11 @@ void usage() {
 #endif
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
+                 "  --block-cache DIR    --serve: PolyCache's tree of 128-token K/V blocks in place of parking whole\n"
+                 "                       conversations; a prompt resumes from the cached blocks and an anchor (the\n"
+                 "                       state at the end of an earlier answer) or a replay of --replay-tokens K (128)\n"
+                 "                       tokens. --block-cache-mib / --block-cache-disk-mib N (8192), --block-states N (4).\n"
+                 "                       Proof of concept, Linux CUDA / HIP builds only\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -4075,6 +4086,11 @@ int main(int argc, char** argv) {
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
+        else if (a == "--block-cache") o.block_dir = next("--block-cache");
+        else if (a == "--block-cache-mib") o.block_mib = std::atoll(next("--block-cache-mib"));
+        else if (a == "--block-cache-disk-mib") o.block_disk_mib = std::atoll(next("--block-cache-disk-mib"));
+        else if (a == "--replay-tokens") o.replay_tokens = std::atoll(next("--replay-tokens"));
+        else if (a == "--block-states") o.block_states = std::atoi(next("--block-states"));
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -4477,6 +4493,13 @@ int main(int argc, char** argv) {
         }
         }
     }
+#if !defined(STRATA_BLOCK_CACHE)
+    // the block cache (third_party/polycache) is compiled into the Linux CUDA and HIP builds only
+    if (!o.block_dir.empty()) {
+        std::fprintf(stderr, "strata: --block-cache: this build has no block cache (Linux CUDA and HIP builds only)\n");
+        return 2;
+    }
+#endif
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
         // STRATA_RESIDENT_HEADROOM_GIB is set (that value wins).
@@ -14338,6 +14361,7 @@ int main(int argc, char** argv) {
             strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().cd_omega,
             strata::kernels::loop_adapter().cd_thinking);   // looped execution mode the live session and checkpoints were read with
 #endif
+        if (!o.block_dir.empty()) o.conversation_cache_mib = 0;   // --block-cache: the blocks in place of parked conversations
         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
         // (the snapshots accept a null draft)
         // #3493: no --conversation-cache-mib given: size the cache for agent use from the RAM that is free now that the model is
@@ -14375,6 +14399,66 @@ int main(int argc, char** argv) {
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
+#if defined(STRATA_BLOCK_CACHE)
+        // --block-cache (block_track.hpp): one GPU, one sequence; the blocks take the place of parked conversations
+        std::unique_ptr<strata::program::BlockTrack> blocks;
+#ifdef STRATA_WITH_LOOP
+        const uint64_t block_loop_key = loop_key_cached;   // the looped mode the blocks' rows are read in: the start-up one
+#endif
+        if (!o.block_dir.empty()) {
+            if (!stages.empty() || o.prompt_cache <= 0 || o.replay_tokens < 0 || o.block_states < 0 ||
+                (o.batch > 0 && use_mtp)) {
+                std::fprintf(stderr, "strata serve: --block-cache needs one GPU (no layer split), the prompt cache "
+                                     "(--prompt-cache > 0) and, with --batch, no draft layer (--mtp); --replay-tokens and "
+                                     "--block-states take 0 or more\n");
+                return 2;
+            }
+            strata::kvc::BlockCacheOptions bo;
+            bo.dir = o.block_dir;
+            bo.ram_bytes = (uint64_t) std::max<int64_t>(o.block_mib, 0) << 20;
+            bo.disk_bytes = (uint64_t) std::max<int64_t>(o.block_disk_mib, 0) << 20;
+            bo.log = stderr;
+            // the compatibility key: what makes a block's bytes mean the same - the model's files, the K/V format, the draft
+            std::string key = "strata pack=" + o.pack + " kv=" + o.kv;
+            for (const std::string& f : o.native_shards) {
+                std::error_code ec;
+                key += " " + std::filesystem::path(f).filename().string() + ":" + std::to_string(std::filesystem::file_size(f, ec));
+            }
+            key += " mtp=" + std::filesystem::path(o.mtp).filename().string();
+#ifdef STRATA_WITH_LOOP
+            // a looped adapter changes every row from its core on, and the rows of its extra passes are part of a block;
+            // its coda set and its start-up mode (passes, LoopCD weight and gating: block_loop_key) change them too
+            if (!o.loop_adapter.empty()) {
+                std::error_code ec;
+                char lk[96];
+                std::snprintf(lk, sizeof lk, " passes=%d omega=%.4g", o.loop_passes > 0 ? o.loop_passes : 2,
+                              (double) o.loop_cd_omega);
+                key += " loop=" + std::filesystem::path(o.loop_adapter).filename().string() + ":" +
+                       std::to_string(std::filesystem::file_size(o.loop_adapter, ec)) + lk + " coda=" + o.loop_coda +
+                       " mode=" + std::to_string(block_loop_key);
+            }
+#endif
+            // a control vector changes the rows of the layers it steers
+            for (const auto& [f, scale] : o.cvec_files) {
+                std::error_code ec;
+                key += " cvec=" + std::filesystem::path(f).filename().string() + ":" +
+                       std::to_string(std::filesystem::file_size(f, ec)) + "@" + std::to_string(scale) + ":" +
+                       std::to_string(o.cvec_first) + "-" + std::to_string(o.cvec_last) + ":" + std::to_string(o.cvec_mode) +
+                       ":" + std::to_string(o.cvec_single);
+            }
+            blocks = std::make_unique<strata::program::BlockTrack>(strata::kvc::make_block_cache(bo), o.replay_tokens,
+                                                                   o.block_states, stderr);
+            std::string why;
+            if (!blocks->bind(&ss, &g, use_mtp ? &mtp.kv_state() : nullptr, key, why)) {
+                std::fprintf(stderr, "strata serve: --block-cache %s: %s\n", o.block_dir.c_str(), why.c_str());
+                return 2;
+            }
+            std::fprintf(stderr, "strata serve: block cache on: %s, RAM %lld MiB, disk %lld MiB, replay %lld tokens, %zu bytes a "
+                                 "token's rows, %d anchors; parked conversations off\n", o.block_dir.c_str(),
+                         (long long) o.block_mib, (long long) o.block_disk_mib, (long long) o.replay_tokens,
+                         blocks->row_bytes(), o.block_states);
+        }
+#endif
         // The park pools (park_pool_policy.hpp): memory held idle between parks so a park does not pay the first touch of fresh pages.
         //   * the segment pool: one arena for the K/V buffers of parked conversations (STRATA_PARK_SEGPOOL_MIB=N sets its size, 0 turns it
         //     off; unset: min(2 GiB, a quarter of the cache); Linux only, the OS layer of Windows and macOS is not written yet: inert there);
@@ -17343,6 +17427,7 @@ int main(int argc, char** argv) {
             // #879: it was running when non-finite logits dropped the cached state; its state may have started from
             // that state (a checkpoint, a parked conversation), so it is not kept as a cache when it ends
             bool tainted = false;
+            int64_t block_approx = -1;     ///< --block-cache: where its rows from a rebuilt state start (-1: none)
             ConvCheckpoint::PromptPlan partial_plan;   ///< --prefill-pipe: the segment it stopped in, read on in its chunks
             // STRATA_SLOT_READ: the slot reads the next turn of its conversation in its own windows (rd_on, until the
             // reply's first token).  `rd`: the prompt tokens still to feed after `x` (from rd_at); w_rd: how many of them
@@ -19894,6 +19979,48 @@ int main(int argc, char** argv) {
                              n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
                              n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
             }
+#if defined(STRATA_BLOCK_CACHE)
+            // --block-cache: a prompt that does not go on from the live session resumes from the cached blocks; the
+            // resume point goes into the checkpoint chain, which the code below restores and reads on from.  The blocks'
+            // rows are read in the start-up mode the compatibility key names (the control vector on when one is loaded,
+            // the start-up looped mode): a request in another mode neither reads nor writes blocks.  A request in
+            // another mode than the live session's drops the chain below, so it reads no blocks either
+#ifdef STRATA_WITH_LOOP
+            const bool block_mode = want_cvec && want_loop_key == block_loop_key;
+            const bool block_same = want_cvec == cvec_cached && want_loop_key == loop_key_cached;
+#else
+            const bool block_mode = want_cvec;
+            const bool block_same = want_cvec == cvec_cached;
+#endif
+            if (blocks && req_imgs.empty() && block_same && block_mode) {
+                strata::core::ConversationCheckpoint bc;
+                std::string berr;
+                const std::vector<int32_t> ids32(ids.begin(), ids.end());   // (the request's ids are int64 here)
+                // --batch: the longest start of this prompt an idle slot holds (its sessions, or a checkpoint of them),
+                // which the code below copies back; the blocks are loaded only where they reach further
+                int64_t slot_have = 0;
+                for (const BSlot& sl : bs) {
+                    if (sl.active || !sl.cached || sl.tainted || sl.img || sl.cvec != want_cvec) continue;
+                    if ((int64_t) sl.ids.size() < n && starts_with(sl.ids, {}))
+                        slot_have = std::max(slot_have, (int64_t) sl.ids.size());
+                    for (const ConvCheckpoint& c : sl.checks)
+                        if ((int64_t) c.ids.size() < n && starts_with(c.ids, c.imgs))
+                            slot_have = std::max(slot_have, (int64_t) c.ids.size());
+                }
+                if (blocks->resume(ids32, live, live_ok && live_imgs.empty(), bc, berr, slot_have)) {
+                    live_ok = false;      // the cells below the resume point are the cached blocks' now
+                    checks.clear();       // the chain's checkpoints held other cells below them
+                    tail_ckpt_len = -1;
+                    checks.push_back(std::move(bc));
+                } else if (!berr.empty()) {
+                    std::fprintf(stderr, "strata serve: block cache: %s; reading the prompt from token 0\n", berr.c_str());
+                    live_ok = false;
+                    checks.clear();
+                    tail_ckpt_len = -1;
+                    blocks->drop();
+                }
+            }
+#endif
             int64_t resume = 0;
             bool from_live = false;
 #ifdef STRATA_WITH_LOOP
@@ -24310,10 +24437,34 @@ int main(int argc, char** argv) {
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
             std::fflush(stdout);
+#if defined(STRATA_BLOCK_CACHE)
+            // the live session's rows are the blocks' only when it was read in the start-up mode (see the resume above)
+#ifdef STRATA_WITH_LOOP
+            const bool live_block_mode = cvec_cached && loop_key_cached == block_loop_key;
+#else
+            const bool live_block_mode = cvec_cached;
+#endif
+            if (blocks) {   // (a --batch admission too: the main session holds the prompt it read, before the slot takes it)
+                if (!cancelled && live_ok && live_imgs.empty() && live_block_mode) blocks->commit(live);
+                else blocks->drop();
+                blocks->say(prompt_ms);
+            }
+#endif
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
                 const auto tc0 = Clock::now();
+#if defined(STRATA_BLOCK_CACHE)
+                if (cont && blocks) {   // --block-cache: the slot's conversation (its answer's blocks, an anchor at its end) first
+                    BSlot& old_sl = bs[(size_t) admit_slot];
+                    const bool same = live.size() >= old_sl.ids.size() &&
+                                      std::equal(old_sl.ids.begin(), old_sl.ids.end(), live.begin());
+                    // (its rows are the blocks' when it was read with the control vector on: --batch runs no looped adapter)
+                    if (!old_sl.active && old_sl.cached && !old_sl.tainted && !old_sl.img && old_sl.cvec &&
+                        !old_sl.ids.empty() && !same)
+                        blocks->commit_from(*bslot_ss[0][(size_t) admit_slot], old_sl.ids, old_sl.block_approx);
+                }
+#endif
                 if (cont) park_slot(admit_slot);   // the conversation the slot holds, before this one overwrites it
                 if (cont && !copy_to_slot(admit_slot, live, err)) {
                     std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
@@ -24340,6 +24491,9 @@ int main(int argc, char** argv) {
                     sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, hold_on);   // the thinking budget goes on in the slot's windows (hold_on: the first token was not ID)
                     sl.t0 = Clock::now();
                     sl.ids = live;
+#if defined(STRATA_BLOCK_CACHE)
+                    sl.block_approx = blocks ? blocks->approx() : -1;   // (its rows from a rebuilt state, for its commit)
+#endif
                     {   // the penalty window of the slot's decode: the reply, from the last prompt token (the first window fed it), as the solo loop counts it
                         const bool slot_pen = req_sp.penalty_last_n > 0 && (req_sp.penalty_repeat != 1.0f || req_sp.penalty_freq != 0.0f || req_sp.penalty_present != 0.0f);
                         sl.pen_n = slot_pen ? std::min(req_sp.penalty_last_n, kPenaltyWindowCap) : 0;
