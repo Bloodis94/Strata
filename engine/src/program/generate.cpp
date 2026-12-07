@@ -19989,11 +19989,13 @@ int main(int argc, char** argv) {
                              n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
             }
 #if defined(STRATA_BLOCK_CACHE)
-            // --block-cache: a prompt that does not go on from the live session resumes from the cached blocks; the
-            // resume point goes into the checkpoint chain, which the code below restores and reads on from.  The blocks'
-            // rows are read in the start-up mode the compatibility key names (the control vector on when one is loaded,
-            // the start-up looped mode): a request in another mode neither reads nor writes blocks.  A request in
-            // another mode than the live session's drops the chain below, so it reads no blocks either
+            // --block-cache: block_track.hpp picks where this prompt is read from, among the live session, the deepest
+            // checkpoint of `checks`, an idle --batch slot, an anchor and a replay of cached blocks.  For an anchor or a
+            // replay it loads the cells below the resume point, and the chain starts again at that point's checkpoint,
+            // which the code below restores and reads on from.  The blocks' rows are those of the start-up mode the
+            // compatibility key names (the control vector on when one is loaded, the start-up looped mode): a request in
+            // another mode or with pictures does not ask the cache; one in another mode than the live session's drops the
+            // chain below and reads from token 0
 #ifdef STRATA_WITH_LOOP
             const bool block_mode = want_cvec && want_loop_key == block_loop_key;
             const bool block_same = want_cvec == cvec_cached && want_loop_key == loop_key_cached;
@@ -20001,24 +20003,34 @@ int main(int argc, char** argv) {
             const bool block_mode = want_cvec;
             const bool block_same = want_cvec == cvec_cached;
 #endif
-            if (blocks && req_imgs.empty() && block_same && block_mode) {
+            if (blocks) blocks->begin(n);
+            if (blocks && !req_imgs.empty()) {
+                blocks->skip("skip-pictures");
+            } else if (blocks && !(block_same && block_mode)) {
+                blocks->skip("skip-mode");
+                if (!block_same) blocks->drop();   // (the mode switch below drops the live session and the chain)
+            } else if (blocks) {
                 strata::core::ConversationCheckpoint bc;
                 std::string berr;
                 const std::vector<int32_t> ids32(ids.begin(), ids.end());   // (the request's ids are int64 here)
+                strata::program::BlockTrack::Held held;
+                for (const ConvCheckpoint& c : checks)
+                    if ((int64_t) c.ids.size() > held.checkpoint && starts_with(c.ids, c.imgs)) held.checkpoint = (int64_t) c.ids.size();
                 // --batch: the longest start of this prompt an idle slot holds (its sessions, or a checkpoint of them),
-                // which the code below copies back; the blocks are loaded only where they reach further
-                int64_t slot_have = 0;
+                // which the code below copies back, with where that slot's rows from a rebuilt state start
                 for (const BSlot& sl : bs) {
                     if (sl.active || !sl.cached || sl.tainted || sl.img || sl.cvec != want_cvec) continue;
-                    if ((int64_t) sl.ids.size() < n && starts_with(sl.ids, {}))
-                        slot_have = std::max(slot_have, (int64_t) sl.ids.size());
-                    for (const ConvCheckpoint& c : sl.checks)
-                        if ((int64_t) c.ids.size() < n && starts_with(c.ids, c.imgs))
-                            slot_have = std::max(slot_have, (int64_t) c.ids.size());
+                    if ((int64_t) sl.ids.size() > held.slot && starts_with(sl.ids, {}))
+                        held.slot = (int64_t) sl.ids.size(), held.slot_approx = sl.block_approx;
+                    for (const ConvCheckpoint& c : sl.checks) {
+                        const int64_t L = (int64_t) c.ids.size();
+                        if (L > held.slot && starts_with(c.ids, c.imgs))
+                            held.slot = L, held.slot_approx = sl.block_approx >= 0 && sl.block_approx <= L ? sl.block_approx : -1;
+                    }
                 }
-                if (blocks->resume(ids32, live, live_ok && live_imgs.empty(), bc, berr, slot_have)) {
-                    live_ok = false;      // the cells below the resume point are the cached blocks' now
-                    checks.clear();       // the chain's checkpoints held other cells below them
+                if (blocks->resume(ids32, live, live_ok && live_imgs.empty(), held, bc, berr)) {
+                    live_ok = false;      // the session is at the resume point now, not at the end of `live`
+                    checks.clear();       // the chain starts again at the resume point
                     tail_ckpt_len = -1;
                     checks.push_back(std::move(bc));
                 } else if (!berr.empty()) {
@@ -24455,7 +24467,6 @@ int main(int argc, char** argv) {
 #endif
             if (blocks) {   // (a --batch admission too: the main session holds the prompt it read, before the slot takes it)
                 if (!cancelled && live_ok && live_imgs.empty() && live_block_mode) blocks->commit(live);
-                else blocks->drop();
                 blocks->say(prompt_ms);
             }
 #endif
