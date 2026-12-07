@@ -14824,74 +14824,6 @@ int main(int argc, char** argv) {
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
-#if defined(STRATA_BLOCK_CACHE)
-        // --block-cache (block_track.hpp): one GPU, one sequence; the blocks take the place of parked conversations
-        std::unique_ptr<strata::program::BlockTrack> blocks;
-#ifdef STRATA_WITH_LOOP
-        const uint64_t block_loop_key = loop_key_cached;   // the looped mode the blocks' rows are read in: the start-up one
-#endif
-        if (!o.block_dir.empty()) {
-            if (!stages.empty() || o.prompt_cache <= 0 || o.replay_tokens < 0 || o.block_states < 0 ||
-                o.block_prefetch_tokens < 0 || (o.batch > 0 && use_mtp)) {
-                std::fprintf(stderr, "strata serve: --block-cache needs one GPU (no layer split), the prompt cache "
-                                     "(--prompt-cache > 0) and, with --batch, no draft layer (--mtp); --replay-tokens, "
-                                     "--block-states and --block-prefetch-tokens take 0 or more\n");
-                return 2;
-            }
-            strata::kvc::BlockCacheOptions bo;
-            bo.dir = o.block_dir;
-            bo.ram_bytes = (uint64_t) std::max<int64_t>(o.block_mib, 0) << 20;
-            bo.disk_bytes = (uint64_t) std::max<int64_t>(o.block_disk_mib, 0) << 20;
-            bo.log = stderr;
-            // the compatibility key: what makes a block's bytes mean the same - the model's files, the K/V format, the draft
-            std::string key = "strata pack=" + o.pack + " kv=" + o.kv;
-            for (const std::string& f : o.native_shards) {
-                std::error_code ec;
-                key += " " + std::filesystem::path(f).filename().string() + ":" + std::to_string(std::filesystem::file_size(f, ec));
-            }
-            key += " mtp=" + std::filesystem::path(o.mtp).filename().string();
-#ifdef STRATA_WITH_LOOP
-            // a looped adapter changes every row from its core on, and the rows of its extra passes are part of a block;
-            // its coda set and its start-up mode (passes, LoopCD weight and gating: block_loop_key) change them too
-            if (!o.loop_adapter.empty()) {
-                std::error_code ec;
-                char lk[96];
-                std::snprintf(lk, sizeof lk, " passes=%d omega=%.4g", o.loop_passes > 0 ? o.loop_passes : 2,
-                              (double) o.loop_cd_omega);
-                key += " loop=" + std::filesystem::path(o.loop_adapter).filename().string() + ":" +
-                       std::to_string(std::filesystem::file_size(o.loop_adapter, ec)) + lk + " coda=" + o.loop_coda +
-                       " mode=" + std::to_string(block_loop_key);
-            }
-#endif
-            // a control vector changes the rows of the layers it steers
-            for (const auto& [f, scale] : o.cvec_files) {
-                std::error_code ec;
-                key += " cvec=" + std::filesystem::path(f).filename().string() + ":" +
-                       std::to_string(std::filesystem::file_size(f, ec)) + "@" + std::to_string(scale) + ":" +
-                       std::to_string(o.cvec_first) + "-" + std::to_string(o.cvec_last) + ":" + std::to_string(o.cvec_mode) +
-                       ":" + std::to_string(o.cvec_single);
-            }
-            blocks = std::make_unique<strata::program::BlockTrack>(strata::kvc::make_block_cache(bo), o.replay_tokens,
-                                                                   o.block_states, stderr);
-            std::string why;
-            if (!blocks->bind(&ss, &g, use_mtp ? &mtp.kv_state() : nullptr, key, why)) {
-                std::fprintf(stderr, "strata serve: --block-cache %s: %s\n", o.block_dir.c_str(), why.c_str());
-                return 2;
-            }
-            std::fprintf(stderr, "strata serve: block cache on: %s, RAM %lld MiB, disk %lld MiB, replay %lld tokens, %zu bytes a "
-                                 "token's rows, %d anchors; parked conversations off\n", o.block_dir.c_str(),
-                         (long long) o.block_mib, (long long) o.block_disk_mib, (long long) o.replay_tokens,
-                         blocks->row_bytes(), o.block_states);
-            // --block-prefetch-tokens: whole blocks only (fewer than 128 tokens ask for none)
-            const int64_t prefetch_blocks = o.block_prefetch_tokens / strata::program::BlockTrack::kGrain;
-            if (prefetch_blocks > 0) {
-                blocks->set_prefetch_blocks((size_t) prefetch_blocks);
-                std::fprintf(stderr, "strata serve: block cache: after each request, up to %lld blocks (%lld tokens) below the "
-                                     "sequence's last whole block go to RAM (--block-prefetch-tokens)\n",
-                             (long long) prefetch_blocks, (long long) (prefetch_blocks * strata::program::BlockTrack::kGrain));
-            }
-        }
-#endif
         // The park pools (park_pool_policy.hpp): memory held idle between parks so a park does not pay the first touch of fresh pages.
         //   * the segment pool: one arena for the K/V buffers of parked conversations (STRATA_PARK_SEGPOOL_MIB=N sets its size, 0 turns it
         //     off; unset: min(2 GiB, a quarter of the cache); Linux only, the OS layer of Windows and macOS is not written yet: inert there);
@@ -15051,6 +14983,72 @@ int main(int argc, char** argv) {
             id.config = *config_fp;
             return true;
         };
+#if defined(STRATA_BLOCK_CACHE)
+        // --block-cache (block_track.hpp): one GPU, one sequence; the blocks take the place of parked conversations
+        std::unique_ptr<strata::program::BlockTrack> blocks;
+#ifdef STRATA_WITH_LOOP
+        const uint64_t block_loop_key = loop_key_cached;   // the looped mode the blocks' rows are read in: the start-up one
+#endif
+        if (!o.block_dir.empty()) {
+            if (!stages.empty() || o.prompt_cache <= 0 || o.replay_tokens < 0 || o.block_states < 0 ||
+                o.block_prefetch_tokens < 0 || (o.batch > 0 && use_mtp)) {
+                std::fprintf(stderr, "strata serve: --block-cache needs one GPU (no layer split), the prompt cache "
+                                     "(--prompt-cache > 0) and, with --batch, no draft layer (--mtp); --replay-tokens, "
+                                     "--block-states and --block-prefetch-tokens take 0 or more\n");
+                return 2;
+            }
+            strata::kvc::BlockCacheOptions bo;
+            bo.dir = o.block_dir;
+            bo.ram_bytes = (uint64_t) std::max<int64_t>(o.block_mib, 0) << 20;
+            bo.disk_bytes = (uint64_t) std::max<int64_t>(o.block_disk_mib, 0) << 20;
+            bo.log = stderr;
+            // the compatibility key: what makes a block's bytes mean the same.  The engine's identity for saved state
+            // (session_identity: every model input by role with its size and sampled content, the engine version, the
+            // backend, the K/V format, context and residency, the resolved rope, STRATA_KV_ROT, the loaded control vector
+            // and the arithmetic switches), and what it leaves out that changes the rows: a looped adapter's file, its
+            // coda set and the start-up looped mode (LoopCD weight and gating).  bind() adds the rows' size and the draft.
+            strata::core::SessionFileIdentity block_id;
+            std::string why;
+            if (!session_identity(block_id, why, {})) {
+                std::fprintf(stderr, "strata serve: --block-cache %s: the engine's identity: %s\n", o.block_dir.c_str(), why.c_str());
+                return 2;
+            }
+            char kb[80];
+            std::snprintf(kb, sizeof kb, "strata blocks model=%016llx config=%016llx", (unsigned long long) block_id.model,
+                          (unsigned long long) block_id.config);
+            std::string key = kb;
+#ifdef STRATA_WITH_LOOP
+            if (!o.loop_adapter.empty()) {
+                uint64_t loop_fp = 0;
+                if (!strata::core::session_model_fingerprint({{"loop adapter", o.loop_adapter}}, loop_fp, why)) {
+                    std::fprintf(stderr, "strata serve: --block-cache %s: the loop adapter: %s\n", o.block_dir.c_str(), why.c_str());
+                    return 2;
+                }
+                std::snprintf(kb, sizeof kb, " loop=%016llx", (unsigned long long) loop_fp);
+                key += kb;
+                key += " coda=" + o.loop_coda + " mode=" + std::to_string(block_loop_key);
+            }
+#endif
+            blocks = std::make_unique<strata::program::BlockTrack>(strata::kvc::make_block_cache(bo), o.replay_tokens,
+                                                                   o.block_states, stderr);
+            if (!blocks->bind(&ss, &g, use_mtp ? &mtp.kv_state() : nullptr, key, why)) {
+                std::fprintf(stderr, "strata serve: --block-cache %s: %s\n", o.block_dir.c_str(), why.c_str());
+                return 2;
+            }
+            std::fprintf(stderr, "strata serve: block cache on: %s, RAM %lld MiB, disk %lld MiB, replay %lld tokens, %zu bytes a "
+                                 "token's rows, %d anchors; parked conversations off\n", o.block_dir.c_str(),
+                         (long long) o.block_mib, (long long) o.block_disk_mib, (long long) o.replay_tokens,
+                         blocks->row_bytes(), o.block_states);
+            // --block-prefetch-tokens: whole blocks only (fewer than 128 tokens ask for none)
+            const int64_t prefetch_blocks = o.block_prefetch_tokens / strata::program::BlockTrack::kGrain;
+            if (prefetch_blocks > 0) {
+                blocks->set_prefetch_blocks((size_t) prefetch_blocks);
+                std::fprintf(stderr, "strata serve: block cache: after each request, up to %lld blocks (%lld tokens) below the "
+                                     "sequence's last whole block go to RAM (--block-prefetch-tokens)\n",
+                             (long long) prefetch_blocks, (long long) (prefetch_blocks * strata::program::BlockTrack::kGrain));
+            }
+        }
+#endif
         // The conversation cache's SSD tier (P2 of the cache admission design; conversation_spill.hpp).  A parked conversation the
         // RAM tier evicts (its byte budget, its slot count, the RAM gate) or a captured one the RAM floor refuses is written as a
         // session file into this process's own folder under the data folder, instead of being dropped; a later request whose
