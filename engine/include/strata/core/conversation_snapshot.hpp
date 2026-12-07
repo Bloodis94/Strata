@@ -59,6 +59,19 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
                                       const QsaState* draft, uint64_t max_tokens, uint64_t max_checkpoints,
                                       std::string& error);
 
+// --block-cache (PolyCache): a stretch of PAGES [first_page, first_page + pages) of one layer's positional state - a
+// page is `page_size` cells (one indexer block) and holds the same bytes in every buffer of the identity layout, so a
+// stretch of pages is a byte range of each part (K, V, their scales, and with `index` the indexer's pooled rows, one
+// a page).  The authoritative pools are read and written (the host copy of a streamed or ring layer); after loading,
+// conversation_kv_refresh() brings a streamed layer's VRAM slots and a ring back in line.  The caller synchronizes
+// the device before a save, and before reading a loaded state.
+size_t conversation_kv_range_bytes(const QsaState& state, const ModelGeometry& g, int64_t pages, bool include_index);
+bool conversation_kv_range_save(const QsaState& state, const ModelGeometry& g, int64_t first_page, int64_t pages,
+                                bool include_index, uint8_t* dst, std::string& error);
+bool conversation_kv_range_load(const QsaState& state, const ModelGeometry& g, int64_t first_page, int64_t pages,
+                                bool include_index, const uint8_t* src, std::string& error);
+bool conversation_kv_refresh(const QsaState& state, const ModelGeometry& g, int64_t upto, std::string& error);
+
 struct ConversationStateSizes {
     size_t gdn = 0, ple = 0, tail = 0, dead = 0, block_pos = 0;
 };

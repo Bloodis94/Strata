@@ -668,6 +668,77 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     return refresh_residency(to, g, upto, error);
 }
 
+namespace {
+// A page's bytes in each part (k, v, k_scale, v_scale, pooled), from the layout of one page.
+bool page_parts(const QsaState& st, const ModelGeometry& g, bool index, std::array<size_t, 5>& per, std::string& error) {
+    const int64_t page = strata::kernels::qsa_real_shapes().page_size;
+    Layout l{};
+    if (!layout(st, g, page, false, l, error)) return false;
+    if (l.cells != page) { error = "conversation snapshot: unexpected page layout"; return false; }
+    per = {l.data, l.value_data, l.scales, l.value_scales, index ? (size_t) g.idx_key_dim * sizeof(float) : 0};
+    if (index && strata::kernels::qsa_real_shapes().idx_block != page) {
+        error = "conversation snapshot: an indexer block is not a page";
+        return false;
+    }
+    return true;
+}
+
+bool range_check(const QsaState& st, int64_t first_page, int64_t pages, bool index, std::string& error) {
+    const int64_t page = strata::kernels::qsa_real_shapes().page_size;
+    if (first_page < 0 || pages < 0 || (first_page + pages) * page > st.max_cells || first_page + pages > st.n_pages ||
+        (index && first_page + pages > st.idx_pooled_rows) || (st.kv_mode != 0 && !st.host.present())) {
+        error = "conversation snapshot: K/V range outside the state";
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
+size_t conversation_kv_range_bytes(const QsaState& st, const ModelGeometry& g, int64_t pages, bool index) {
+    std::array<size_t, 5> per{};
+    std::string error;
+    if (!page_parts(st, g, index, per, error)) return 0;
+    size_t n = 0;
+    for (size_t x : per) n += x;
+    return n * (size_t) pages;
+}
+
+bool conversation_kv_range_save(const QsaState& st, const ModelGeometry& g, int64_t first_page, int64_t pages,
+                                bool index, uint8_t* dst, std::string& error) {
+    std::array<size_t, 5> per{};
+    if (!page_parts(st, g, index, per, error) || !range_check(st, first_page, pages, index, error)) return false;
+    const auto src = pools(st);
+    size_t at = 0;
+    for (size_t i = 0; i < 5; ++i) {
+        const size_t n = per[i] * (size_t) pages;
+        if (!n) continue;
+        if (!src[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+        if (!transfer(dst + at, static_cast<const uint8_t*>(src[i]) + per[i] * (size_t) first_page, n, error)) return false;
+        at += n;
+    }
+    return true;
+}
+
+bool conversation_kv_range_load(const QsaState& st, const ModelGeometry& g, int64_t first_page, int64_t pages,
+                                bool index, const uint8_t* src, std::string& error) {
+    std::array<size_t, 5> per{};
+    if (!page_parts(st, g, index, per, error) || !range_check(st, first_page, pages, index, error)) return false;
+    const auto dst = pools(st);
+    size_t at = 0;
+    for (size_t i = 0; i < 5; ++i) {
+        const size_t n = per[i] * (size_t) pages;
+        if (!n) continue;
+        if (!dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+        if (!transfer(static_cast<uint8_t*>(dst[i]) + per[i] * (size_t) first_page, src + at, n, error)) return false;
+        at += n;
+    }
+    return true;
+}
+
+bool conversation_kv_refresh(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    return refresh_residency(st, g, upto, error);
+}
+
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
