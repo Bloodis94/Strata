@@ -17,7 +17,7 @@
 //
 // approx_from_ is where the rows of the serve loop's current history (the live session and its chain) start to come
 // from a rebuilt state (-1: none); every block put from or past it carries kFromReplay.  It changes only with the way a
-// request takes, in resume(), and on a failure or a mode switch (drop()).
+// request takes, in resume(), and on a failure or a flush.
 #include "block_cache.hpp"   // third_party/polycache/src, on the strata target's include path
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_snapshot.hpp"
@@ -42,7 +42,7 @@ public:
 
     struct Report {
         // block_way's name of the way taken (live, checkpoint, slot, anchor, replay, fresh), or why the request did not
-        // ask the cache (skip-pictures, skip-mode); "slot" too for a --batch slot's commit (commit_from)
+        // ask the cache (skip-pictures, skip-mode, skip-flush); "slot" too for a --batch slot's commit (commit_from)
         const char* way = "fresh";
         int64_t n = 0, at = 0, s = 0, r = 0, blocks = 0, from_disk = 0;
         double match_ms = 0, load_ms = 0, put_ms = 0, anchor_ms = 0;
@@ -75,8 +75,17 @@ public:
         rep_ = Report{};
         rep_.n = n;
     }
-    /// The request does not ask the cache (`why`: skip-pictures, skip-mode); the serve loop picks on its own.
+    /// The request does not ask the cache (`why`: skip-pictures, skip-mode, skip-flush); the serve loop picks on its own.
     void skip(const char* why) { rep_.way = why; }
+
+    /// #879: non-finite logits dropped every state that may hold the poison.  The anchors go with them and the rows
+    /// from a rebuilt state are forgotten; the caller does not ask the cache for the request that sees the flush (it
+    /// reads its prompt from token 0).  Blocks already in the cache stay: a request that met non-finite logits commits
+    /// nothing (its live session is invalid), so every block came from a request whose logits stayed finite.
+    void flush() {
+        anchors_.clear();
+        approx_from_ = -1;
+    }
 
     /// What the serve loop holds besides the live session, for the prompt of this request: the deepest checkpoint of its
     /// chain the prompt starts with, and the longest start of the prompt an idle --batch slot holds (with where that

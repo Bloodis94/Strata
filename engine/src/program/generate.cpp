@@ -20756,6 +20756,11 @@ int main(int argc, char** argv) {
                 }
             }
             nf_hit = false;
+#if defined(STRATA_BLOCK_CACHE)
+            // --block-cache: the #879 flush below also drops the anchors, and this request does not ask the cache
+            const bool block_flushed = nan_flush;
+            if (blocks && nan_flush) blocks->flush();
+#endif
             // #879: an earlier window met non-finite logits.  The poison sits in a conversation's K/V and recurrent
             // state, so nothing that may hold it is continued: the live session, every checkpoint, every parked
             // conversation and every idle batch slot go, and this prompt is read from token 0 (resume == 0 below)
@@ -20800,8 +20805,8 @@ int main(int argc, char** argv) {
             // replay it loads the cells below the resume point, and the chain starts again at that point's checkpoint,
             // which the code below restores and reads on from.  The blocks' rows are those of the start-up mode the
             // compatibility key names (the control vector on when one is loaded, the start-up looped mode): a request in
-            // another mode or with pictures does not ask the cache; one in another mode than the live session's drops the
-            // chain below and reads from token 0
+            // another mode, with pictures, or right after a #879 flush does not ask the cache; one in another mode than
+            // the live session's drops the chain below and reads from token 0
 #ifdef STRATA_WITH_LOOP
             const bool block_mode = want_cvec && want_loop_key == block_loop_key;
             const bool block_same = want_cvec == cvec_cached && want_loop_key == loop_key_cached;
@@ -20810,7 +20815,9 @@ int main(int argc, char** argv) {
             const bool block_same = want_cvec == cvec_cached;
 #endif
             if (blocks) blocks->begin(n);
-            if (blocks && !req_imgs.empty()) {
+            if (blocks && block_flushed) {
+                blocks->skip("skip-flush");
+            } else if (blocks && !req_imgs.empty()) {
                 blocks->skip("skip-pictures");
             } else if (blocks && !(block_same && block_mode)) {
                 blocks->skip("skip-mode");
