@@ -680,6 +680,35 @@ int main() {
                 check(!conversation_kv_restore(bad,f.state,f.g,upto,index,err),"reject malformed payload");
             }
         }
+        {
+            // --block-cache: a stretch of pages as one byte range (conversation_kv_range_save / _load) comes back
+            // byte-exact, the pages below it keep their bytes, and a range past the state is refused
+            const auto s=qsa_real_shapes();
+            const bool index=mode!=2;
+            const int64_t first=3, pages=2;
+            if ((!index || s.idx_block==s.page_size) && (first+pages)*s.page_size<=f.state.max_cells &&
+                (!index || first+pages<=f.state.idx_pooled_rows)) {
+                std::string err;
+                const size_t n=conversation_kv_range_bytes(f.state,f.g,pages,index), nb=conversation_kv_range_bytes(f.state,f.g,first,index);
+                check(n>0 && nb>0,"range sizes");
+                std::vector<uint8_t> a(n), b(n), back(n), below(nb), below_after(nb);
+                f.fill(29);
+                cuda_check(cudaDeviceSynchronize());
+                check(conversation_kv_range_save(f.state,f.g,first,pages,index,a.data(),err),"range save A");
+                f.fill(201);
+                cuda_check(cudaDeviceSynchronize());
+                check(conversation_kv_range_save(f.state,f.g,first,pages,index,b.data(),err) && a!=b,"range save B differs from A");
+                check(conversation_kv_range_save(f.state,f.g,0,first,index,below.data(),err),"pages below the range");
+                check(conversation_kv_range_load(f.state,f.g,first,pages,index,a.data(),err),"range load A over B");
+                check(conversation_kv_refresh(f.state,f.g,(first+pages)*s.page_size,err),"refresh after the load");
+                cuda_check(cudaDeviceSynchronize());
+                check(conversation_kv_range_save(f.state,f.g,first,pages,index,back.data(),err) && back==a,"range round trip byte-exact");
+                check(conversation_kv_range_save(f.state,f.g,0,first,index,below_after.data(),err) && below_after==below,
+                      "pages below the range unchanged");
+                check(!conversation_kv_range_save(f.state,f.g,f.state.n_pages,1,index,back.data(),err),"range past the state refused");
+                check(!conversation_kv_range_load(f.state,f.g,-1,1,index,a.data(),err),"negative first page refused");
+            }
+        }
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     if (!std::getenv("STRATA_PARK_ASYNC") && !std::getenv("STRATA_CKPT_ASYNC") &&
