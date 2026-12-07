@@ -928,46 +928,60 @@ total host RAM.
 
 ### Block cache (`--block-cache`, proof of concept, off by default)
 
-**This is a proof of concept, not a released feature.** It is in the Linux CUDA and HIP builds of `strata` only. Without
+**This is a proof of concept, not a released feature.** It is compiled into the Linux builds of `strata`: the CUDA build
+(built and measured) and the HIP build (it adds the cache too, but no HIP build of it was compiled or tested). Without
 `--block-cache` nothing changes. Any other build (Windows, Mac, Intel) stops at start when it is given.
 
 `--block-cache DIR` keeps the K/V of the prompts the engine has read as blocks of 128 tokens, in RAM and in `DIR` on disk,
 in place of parking whole conversations. The cache is [PolyCache](../engine/third_party/polycache/UPSTREAM.md). A block is
 named by its own tokens and every token before them, so conversations that start the same way share their first blocks, and
 the blocks on disk are there again after a restart. The running state (the recurrent layers, the indexer tails, the PLE
-history) is not in a block. A prompt starts from whichever of these reads the fewest tokens:
+history) is not in a block.
 
-- the **live session**, when the prompt continues what the engine holds. On a tie it wins: nothing is loaded.
-- an **anchor**: the state kept at the end of one of the last answers, when the prompt starts with that answer's tokens. The
-  blocks below it come from the cache.
-- a **replay**: the blocks the cache has, less the last `--replay-tokens` tokens, which are read again from an empty running
-  state. The state after them is rebuilt, not the exact one; blocks written from it are marked in the cache.
+Where a prompt starts:
+
+- From an **exact state** when there is one: the **live session** the prompt continues, the engine's own **checkpoint** (a
+  turn of the conversation it holds), an idle `--batch` **slot** that holds the start of the prompt, or an **anchor** (the
+  state kept at the end of one of the last answers, when the prompt starts with that answer's tokens; the blocks below it
+  come from the cache). The one that reads the fewest tokens wins; on a tie the one with the least to load.
+- From a **replay** only when it reads more than `--replay-tokens` + 128 tokens fewer than the best exact state (or when there
+  is none): the blocks the cache has, less the last `--replay-tokens` tokens, which are read again from an empty running state.
+  The state after them is rebuilt, not the exact one; blocks written from it are marked in the cache.
+- When the cache wins over the live session, only the blocks above what the live session holds are loaded.
 
 So after a short request (a classifier, an earlier turn sent again) the next long prompt does not read again what the cache
-holds: its blocks are loaded in place of the live session.
+holds, and the same prompt sent again goes on from the engine's own checkpoint.
 
 | Option | Effect |
 | --- | --- |
-| `--block-cache DIR` | Turns the block cache on (with `--serve`). Parking conversations is off (`--conversation-cache-mib` becomes 0). Needs `--prompt-cache` above 0 and one GPU (no `--layer-split`); with `--batch`, no `--mtp`. Each model and setting gets its own folder inside `DIR`. |
+| `--block-cache DIR` | Turns the block cache on (with `--serve`). Parking conversations is off (`--conversation-cache-mib` becomes 0). Needs `--prompt-cache` above 0 and one GPU (no `--layer-split`); with `--batch`, no `--mtp`. |
 | `--block-cache-mib N` | RAM for blocks, default 8192. The block used least recently leaves RAM first and stays on disk. |
 | `--block-cache-disk-mib N` | Disk for blocks, default 8192. Past it, new blocks stay in RAM only. |
 | `--replay-tokens K` | Tokens read again on a replay, default 128. |
-| `--block-states N` | Anchors kept, default 4. `0`: replays only. |
-| `--block-prefetch-tokens N` | After each request, bring up to N / 128 blocks from disk to RAM ahead of time: the ones that followed the request's last whole block the last time (its continuation used most recently). The cache reads them on its own thread and lets any block a prompt asks for go first. Default `0` (off). `8192` matches an 8K `--kv-resident` window. |
+| `--block-states N` | Anchors kept, default 4. `0`: no anchors. |
+| `--block-prefetch-tokens N` | After each request, bring up to N / 128 blocks from disk to RAM ahead of time: the ones that followed the request's last whole block the last time (its continuation used most recently). The cache reads them on its own thread and lets any block a prompt asks for go first. Default `0` (off). `8192` is the value measured below. |
 
-The engine log has one `strata serve: block cache: way=...` line per request: how the prompt started (`live`, `slot`,
-`anchor`, `replay` or `fresh`), the blocks loaded and the time it took. A prompt with pictures, a request with the control
-vector off (`cvec=0`) or with another looped mode than the start-up one reads as before, without blocks. With
-`--block-prefetch-tokens` the line also says how many blocks were asked for and how many prefetches have brought from
-disk so far. The prefetch is measured once (below).
+**Which blocks are used.** The blocks of one model and its settings live in their own folder inside `DIR`, named by the
+engine's identity for saved state (the one session files use): the model's files (their size and sampled content), the engine
+version, the backend, `--kv`, `--max-context`, `--kv-resident`, the rope settings, `STRATA_KV_ROT`, the loaded control vector
+and the settings that change the computed numbers, and for a looped adapter its file and mode. After an engine update or a
+change of any of these, the old blocks are not used; their folder stays in `DIR` until you remove it.
+
+The engine log has one `strata serve: block cache: way=...` line per request: where the prompt started (`live`,
+`checkpoint`, `slot`, `anchor`, `replay` or `fresh`), the blocks loaded and the time it took. A request with pictures, with
+the control vector off (`cvec=0`) or with another looped mode than the start-up one does not use the cache (`skip-pictures`,
+`skip-mode`). After non-finite logits (#879) the anchors are dropped too and the next request reads its prompt from token 0
+(`skip-flush`); the blocks stay, because a request that met non-finite logits adds none. With `--block-prefetch-tokens`
+the line also says how many blocks were asked for and how many prefetches have brought from disk so far.
 
 **Measured on 2026-12-07: classic conversation cache against block cache.** Qwen4-35B-A3B UD-Q3_K_XL, the `q4_lite` build of
 this branch, one Tesla V100-SXM2 16 GB, 98 GB of RAM, a virtual hard disk. The same arguments in both arms (`--kv int8
 --kv-resident 8192 --max-context 262144 --spec 4 --lookup-max-t 8 --ple-io ram --expert-cache auto`, `--batch 3`). Classic: no
 `--block-cache`, so the conversation cache takes 8192 MiB of RAM for up to 4 parked conversations, with its SSD tier.
 Block cache: `--block-cache-mib 8192`, with `--block-cache-disk-mib 0` in RAM, or `16384` on the disk for the restart rows.
-One run of each request; the classic arm, the restart rows and the fresh prompts ran on the build just before the resume rule
-above, which takes the same way on those requests.
+One run of each request. **These runs predate the resume rule above**: then the live session or a replay won without the
+`--replay-tokens` + 128 margin, the engine's own checkpoints and the slots' rows were not weighed, all the blocks below the
+resume point were loaded, and the compatibility key named the model files by name and size. Not re-measured since.
 
 | Case | Classic cache | Block cache |
 | --- | --- | --- |
@@ -978,8 +992,10 @@ above, which takes the same way on those requests.
 | After a restart, a last turn of 20,362 tokens | 20,362 tokens read, 7,286.2 ms | 137 tokens read, 770.6 ms |
 | Three conversations taking turns (12K, 20K and 30K tokens) | 19-22 tokens a turn | 19-22 tokens a turn; one turn read 265 (a replay) |
 | The live conversation continued with about 20 tokens | 155 tokens read, 273.4 ms | 23 tokens read, 255.3 ms |
-| The same 16K-token prompt again | 5 tokens read, 25.2 ms | 197 tokens read, 533.6 ms |
+| The same 16K-token prompt again | 5 tokens read, 25.2 ms | 197 tokens read, 533.6 ms (a replay; the classic cache's 5 came from its checkpoint, which the block cache now weighs too) |
 
+- In the recorded session 94 of the 102 requests started from a replay, that is from a rebuilt state. Whether their answers
+  equal those from an exact state was not measured.
 - **A short request, then a long one the cache holds** (after a restart on the disk tier: a conversation's first turn of 8,059
   tokens again, a 3 s pause, then its second turn of 24,148 tokens): 212 tokens read, 1,026.1 ms (187 blocks from the disk in
   487.9 ms). With `--block-prefetch-tokens 8192`: 212 tokens read, 751.7 ms (the same blocks in 209.7 ms; the prefetch had
@@ -995,15 +1011,14 @@ above, which takes the same way on those requests.
 
 Limits seen in these runs:
 
-- The same prompt sent again reads 197 tokens (a replay) where the classic cache reads 5.
 - The blocks of a request are written after its answer (`DONE`), on the thread that serves requests: about 1.1-1.2 ms a block,
   up to 1,165.7 ms after a fresh 128K-token prompt. A request that arrives then waits for it.
 - "After a restart" means the block files were dropped from the system's file cache; the virtual disk below may still have
   held them, so a really cold disk can be slower.
 - Only the CUDA build ran. The HIP build was not compiled; the Intel (SYCL) and Mac (Metal) builds have no block cache.
 
-Earlier reference, from PolyStrata (a fork of Strata) with the same block cache code: Qwen3.8-Flash-Next on one Tesla
-V100-SXM2 16 GB. A 12.5K-token prompt that came back after another conversation read in 0.7-0.95 s instead of 9-13 s (an
+Earlier reference, from the code this port started from (PolyStrata commits a539bc1 and e028fa5): Qwen3.8-Flash-Next on one
+Tesla V100-SXM2 16 GB. A 12.5K-token prompt that came back after another conversation read in 0.7-0.95 s instead of 9-13 s (an
 anchor: 96-97 blocks loaded in 117-147 ms). A replay read 193-195 tokens instead of 12K.
 
 ### Session files (disk)
