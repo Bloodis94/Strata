@@ -949,10 +949,13 @@ history) is not in a block. A prompt that does not continue the live session sta
 | `--block-cache-disk-mib N` | Disk for blocks, default 8192. Past it, new blocks stay in RAM only. |
 | `--replay-tokens K` | Tokens read again on a replay, default 128. |
 | `--block-states N` | Anchors kept, default 4. `0`: replays only. |
+| `--block-prefetch-tokens N` | After each request, bring up to N / 128 blocks from disk to RAM ahead of time: the ones that followed the request's last whole block the last time (its continuation used most recently). The cache reads them on its own thread and lets any block a prompt asks for go first. Default `0` (off). `8192` matches an 8K `--kv-resident` window. |
 
 The engine log has one `strata serve: block cache: way=...` line per request: how the prompt started (`live`, `slot`,
 `anchor`, `replay` or `fresh`), the blocks loaded and the time it took. A prompt with pictures, a request with the control
-vector off (`cvec=0`) or with another looped mode than the start-up one reads as before, without blocks.
+vector off (`cvec=0`) or with another looped mode than the start-up one reads as before, without blocks. With
+`--block-prefetch-tokens` the line also says how many blocks were asked for and how many prefetches have brought from
+disk so far. The prefetch is implemented and tested in PolyCache without a GPU; it is not measured in an engine yet.
 
 Measured with the same code in PolyStrata (a fork of Strata), not in this tree: Qwen3.8-Flash-Next on one Tesla V100-SXM2
 16 GB. A 12.5K-token prompt that came back after another conversation read in 0.7-0.95 s instead of 9-13 s (an anchor:
