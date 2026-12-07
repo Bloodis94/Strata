@@ -975,46 +975,49 @@ the control vector off (`cvec=0`) or with another looped mode than the start-up 
 the line also says how many blocks were asked for and how many prefetches have brought from disk so far.
 
 **Measured on 2026-12-07: classic conversation cache against block cache.** Qwen4-35B-A3B UD-Q3_K_XL, the `q4_lite` build of
-this branch, one Tesla V100-SXM2 16 GB, 98 GB of RAM, a virtual hard disk. The same arguments in both arms (`--kv int8
---kv-resident 8192 --max-context 262144 --spec 4 --lookup-max-t 8 --ple-io ram --expert-cache auto`, `--batch 3`). Classic: no
-`--block-cache`, so the conversation cache takes 8192 MiB of RAM for up to 4 parked conversations, with its SSD tier.
-Block cache: `--block-cache-mib 8192`, with `--block-cache-disk-mib 0` in RAM, or `16384` on the disk for the restart rows.
-One run of each request. **These runs predate the resume rule above**: then the live session or a replay won without the
-`--replay-tokens` + 128 margin, the engine's own checkpoints and the slots' rows were not weighed, all the blocks below the
-resume point were loaded, and the compatibility key named the model files by name and size. Not re-measured since.
+this branch with the resume rule above, one Tesla V100-SXM2 16 GB, 98 GB of RAM, a virtual hard disk. The same arguments in both arms
+(`--kv int8 --kv-resident 8192 --max-context 262144 --spec 4 --lookup-max-t 8 --ple-io ram --expert-cache auto`, `--batch 3`). Classic:
+no `--block-cache`, so the conversation cache takes 8192 MiB of RAM for up to 4 parked conversations, with its SSD tier. Block cache:
+`--block-cache-mib 8192`, with `--block-cache-disk-mib 0` in RAM, or `16384` on the disk for the restart rows. One run of each request.
 
 | Case | Classic cache | Block cache |
 | --- | --- | --- |
-| A recorded Claude Code session sent again (43 requests, the 43 again, 16 more taking turns; each answer cut at 8 tokens): tokens read, prompt time | 432,409 tokens, 312.8 s | 214,544 tokens, 126.3 s |
-| The second pass of the 43 requests: tokens read, prompt time, slowest first token | 151,920, 129.2 s, 24.66 s | 7,928, 23.4 s, 0.84 s |
-| A 12K-token document with another question (a branch) | 12,072 tokens read, 4,515.7 ms | 168 tokens read, 436.5 ms |
-| After a restart, a conversation's last turn of 30,217 tokens | 30,217 tokens read, 10,640.3 ms | 136 tokens read, 1,220.8 ms (235 blocks from the disk in 849.8 ms) |
-| After a restart, a last turn of 20,362 tokens | 20,362 tokens read, 7,286.2 ms | 137 tokens read, 770.6 ms |
-| Three conversations taking turns (12K, 20K and 30K tokens) | 19-22 tokens a turn | 19-22 tokens a turn; one turn read 265 (a replay) |
-| The live conversation continued with about 20 tokens | 155 tokens read, 273.4 ms | 23 tokens read, 255.3 ms |
-| The same 16K-token prompt again | 5 tokens read, 25.2 ms | 197 tokens read, 533.6 ms (a replay; the classic cache's 5 came from its checkpoint, which the block cache now weighs too) |
+| A recorded Claude Code session sent again (43 requests, the 43 again, 16 more taking turns; each answer cut at 8 tokens): tokens read, prompt time | 416,161 tokens, 245.0 s | 211,707 tokens, 120.2 s |
+| The second pass of the 43 requests: tokens read, prompt time, slowest first token | 151,898, 119.9 s, 18.22 s | 7,907, 20.3 s, 0.82 s |
+| A 12K-token document with another question (a branch) | 12,072 tokens read, 5,637.8 ms | 167 tokens read, 424.5 ms |
+| After a restart, a conversation's last turn of 30,217 tokens | 30,217 tokens read, 10,623.4 ms | 136 tokens read, 859.1 ms (235 blocks from the disk in 499.5 ms) |
+| After a restart, a last turn of 20,362 tokens | 20,362 tokens read, 7,316.1 ms | 137 tokens read, 769.8 ms |
+| Three conversations taking turns (12K, 20K and 30K tokens), the six turns after each one's first | 19-22 tokens a turn | four turns from an anchor, 19-22 tokens; two by a replay, 246 and 264 tokens |
+| The live conversation continued with about 20 tokens | 155 tokens read, 271.1 ms | 23 tokens read, 234.6 ms |
+| The same 16K-token prompt again | 5 tokens read, 25.6 ms | 5 tokens read, 26.5 ms (the engine's own checkpoint) |
 
-- In the recorded session 94 of the 102 requests started from a replay, that is from a rebuilt state. Whether their answers
-  equal those from an exact state was not measured.
-- **A short request, then a long one the cache holds** (after a restart on the disk tier: a conversation's first turn of 8,059
-  tokens again, a 3 s pause, then its second turn of 24,148 tokens): 212 tokens read, 1,026.1 ms (187 blocks from the disk in
-  487.9 ms). With `--block-prefetch-tokens 8192`: 212 tokens read, 751.7 ms (the same blocks in 209.7 ms; the prefetch had
-  brought 64 of them to RAM during the pause). Measured once.
-- **Expert slots in VRAM: the same in both arms**: 6,345 slots (9.31 GiB), 883 MiB of VRAM free with everything loaded. Both
-  caches use host RAM only.
-- **Prefill and decode: no difference.** Fresh prompts, median of 3 runs, classic / block, decode: 4K 93.5 / 101.1, 16K 90.6 /
-  94.9, 32K 96.6 / 94.7, 64K 99.8 / 86.6, 128K 93.8 / 86.5 tok/s. The runs of one arm differ by up to 31 tok/s (lookup drafting
-  accepts a different number of tokens per text), and the ranges of the two arms overlap at every size. Prefill medians differ
-  by 0.2-1.3% (128K: 2,658.7 / 2,685.1 tok/s).
-- **The classic cache writes to its SSD tier in the background**, here a hard disk: 31 writes of 1.8-26.3 s while the next
-  requests ran, and 8 reads back of up to 19.4 s. The block cache in RAM (`--block-cache-disk-mib 0`) writes nothing to disk.
+- In the recorded session 57 of the 102 requests started from a replay, that is from a rebuilt state (33 from the engine's checkpoint, 6
+  live, 3 from an anchor, 3 fresh). Whether the answers after a replay equal those from an exact state was not measured.
+- **A short request, then a long one the cache holds** (after a restart on the disk tier: a conversation's first turn of 8,059 tokens
+  again, a 3 s pause, then its second turn of 24,148 tokens): 212 tokens read, 683.8 ms; only the 125 blocks above the short request's
+  were loaded, from the disk in 263.1 ms. With `--block-prefetch-tokens 8192`: 212 tokens read, 597.9 ms (the same blocks in 178.0 ms;
+  the prefetch had brought 64 of them to RAM during the pause). Measured once.
+- **Expert slots in VRAM: the same in both arms**: 6,345 slots (9.31 GiB), 883 MiB of VRAM free with everything loaded. Both caches use
+  host RAM only.
+- **Prefill and decode: no difference.** Fresh prompts, median of 3 runs, classic / block, decode: 4K 97.5 / 98.0, 16K 92.6 / 93.2, 32K
+  93.2 / 91.8, 64K 93.2 / 93.4, 128K 85.7 / 88.5 tok/s. The runs of one arm differ by up to 17.3 tok/s (lookup drafting accepts a
+  different number of tokens per text), and the ranges of the two arms overlap at every size. Prefill medians differ by 0.1-2.3% (128K:
+  2,655.2 / 2,685.1 tok/s).
+- **Start-up**: the identity the key is built from is computed at start; a warm start took 14.26-14.67 s with the block cache and 14.51 s
+  without, so its cost does not show.
+- **The classic cache writes to its SSD tier in the background**, here a hard disk: 37 writes of 2.0-41.1 s while the next requests ran,
+  and 7 reads back of up to 13.8 s. The block cache in RAM (`--block-cache-disk-mib 0`) writes nothing to disk.
 
 Limits seen in these runs:
 
-- The blocks of a request are written after its answer (`DONE`), on the thread that serves requests: about 1.1-1.2 ms a block,
-  up to 1,165.7 ms after a fresh 128K-token prompt. A request that arrives then waits for it.
-- "After a restart" means the block files were dropped from the system's file cache; the virtual disk below may still have
-  held them, so a really cold disk can be slower.
+- The blocks of a request are written after its answer (`DONE`), on the thread that serves requests: about 1.1 ms a block, up to
+  1,126.2 ms after a fresh 128K-token prompt. A request that arrives then waits for it.
+- An anchor serves a turn only when the answer the client sends back tokenizes to the engine's own tokens and the anchor is among the
+  `--block-states` kept; one turn read 246 tokens by a replay in one run where another run of the same requests took the anchor (21).
+- After a restart a turn can read more tokens from the engine's own checkpoint than a replay would (300 instead of 220): a replay must
+  save more than `--replay-tokens` + 128 tokens. It took 421.2 ms, less than the replay's 537.7 ms in an earlier run.
+- "After a restart" means the block files were dropped from the system's file cache; the virtual disk below may still have held them, so
+  a really cold disk can be slower.
 - Only the CUDA build ran. The HIP build was not compiled; the Intel (SYCL) and Mac (Metal) builds have no block cache.
 
 Earlier reference, from the code this port started from (PolyStrata commits a539bc1 and e028fa5): Qwen3.8-Flash-Next on one
