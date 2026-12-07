@@ -40,6 +40,7 @@ public:
         int64_t n = 0, at = 0, s = 0, r = 0, blocks = 0, from_disk = 0;
         double match_ms = 0, load_ms = 0, put_ms = 0, anchor_ms = 0;
         size_t put = 0, put_replay = 0;
+        size_t prefetch_asked = 0;  // the max_blocks of the prefetch commit() asked for (0: none)
     };
 
     BlockTrack(std::unique_ptr<kvc::KvCacheProvider> cache, int64_t replay, int anchors, FILE* log)
@@ -58,6 +59,9 @@ public:
         return cache_->describe({key, block_bytes_ / kGrain, (uint32_t) kGrain}, why);
     }
     size_t row_bytes() const { return block_bytes_ / kGrain; }
+    /// --block-prefetch-tokens: after each commit, up to `n` blocks below the sequence's last whole block (its
+    /// continuation used most recently) go to RAM on the cache's own thread.  0 (the default): none asked.
+    void set_prefetch_blocks(size_t n) { prefetch_blocks_ = n; }
 
     /// Before the serve loop picks where a request goes on from.  live: what the session holds (live_ok: valid).
     /// When the prompt does not start with it, loads the cells below the resume point and returns the checkpoint to put
@@ -144,6 +148,10 @@ public:
                 ++rep_.put;
                 rep_.put_replay += approx ? 1 : 0;
             }
+            if (prefetch_blocks_ > 0) {   // (it returns at once: the walk runs on the cache's thread, after its fetches)
+                cache_->prefetch(chain.back(), prefetch_blocks_);
+                rep_.prefetch_asked = prefetch_blocks_;
+            }
         }
         rep_.put_ms = ms_since(t0);
         const auto t1 = Clock::now();
@@ -205,15 +213,19 @@ public:
         const kvc::ProviderStats st = cache_->stats();
         size_t anchor_bytes = 0;
         for (const Anchor& a : anchors_) anchor_bytes += a.ck.bytes() + a.part.size();
+        char pf[128] = "";   // with --block-prefetch-tokens only
+        if (prefetch_blocks_ > 0)
+            std::snprintf(pf, sizeof pf, " | prefetch %zu blocks asked, %llu brought from disk so far, %llu walks pending",
+                          rep_.prefetch_asked, (unsigned long long) st.prefetched, (unsigned long long) st.prefetch_queued);
         std::fprintf(log_, "strata serve: block cache: way=%s n=%lld at=%lld s=%lld r=%lld blocks=%lld | match %.2f ms, load "
                            "%.1f ms, prompt %.0f ms | put %zu blocks (%zu after a replay) in %.1f ms, anchor %.1f ms | "
                            "tree %llu nodes, %llu in RAM (%.0f MiB), %llu on disk (%.0f MiB), %llu after a replay | "
-                           "anchors %zu (%.0f MiB)\n",
+                           "anchors %zu (%.0f MiB)%s\n",
                      rep_.way, (long long) rep_.n, (long long) rep_.at, (long long) rep_.s, (long long) rep_.r,
                      (long long) rep_.blocks, rep_.match_ms, rep_.load_ms, prompt_ms, rep_.put, rep_.put_replay,
                      rep_.put_ms, rep_.anchor_ms, (unsigned long long) st.nodes, (unsigned long long) st.ram_nodes,
                      st.ram_bytes / 1048576.0, (unsigned long long) st.disk_nodes, st.disk_bytes / 1048576.0,
-                     (unsigned long long) st.from_replay, anchors_.size(), anchor_bytes / 1048576.0);
+                     (unsigned long long) st.from_replay, anchors_.size(), anchor_bytes / 1048576.0, pf);
         std::fflush(log_);
     }
     const Report& report() const { return rep_; }
@@ -309,6 +321,7 @@ private:
     std::deque<Anchor> anchors_;
     uint64_t clock_ = 0;
     int64_t approx_from_ = -1;
+    size_t prefetch_blocks_ = 0;
     Report rep_;
 };
 

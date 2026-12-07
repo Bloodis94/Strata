@@ -844,6 +844,7 @@ struct Options {
     std::string block_dir;             ///< --block-cache DIR: PolyCache's tree of 128-token blocks (block_track.hpp)
     int64_t block_mib = 8192, block_disk_mib = 8192, replay_tokens = 128;
     int block_states = 4;              ///< --block-states: anchors (running states at the end of answers) kept
+    int64_t block_prefetch_tokens = 0; ///< --block-prefetch-tokens N: after a request, N / 128 blocks to RAM (0: off)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -1278,7 +1279,8 @@ void usage() {
                  "  --block-cache DIR    --serve: PolyCache's tree of 128-token K/V blocks in place of parking whole\n"
                  "                       conversations; a prompt resumes from the cached blocks and an anchor (the\n"
                  "                       state at the end of an earlier answer) or a replay of --replay-tokens K (128)\n"
-                 "                       tokens. --block-cache-mib / --block-cache-disk-mib N (8192), --block-states N (4).\n"
+                 "                       tokens. --block-cache-mib / --block-cache-disk-mib N (8192), --block-states N (4),\n"
+                 "                       --block-prefetch-tokens N (0: off; 8192 matches --kv-resident 8192).\n"
                  "                       Proof of concept, Linux CUDA / HIP builds only\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
@@ -4091,6 +4093,7 @@ int main(int argc, char** argv) {
         else if (a == "--block-cache-disk-mib") o.block_disk_mib = std::atoll(next("--block-cache-disk-mib"));
         else if (a == "--replay-tokens") o.replay_tokens = std::atoll(next("--replay-tokens"));
         else if (a == "--block-states") o.block_states = std::atoi(next("--block-states"));
+        else if (a == "--block-prefetch-tokens") o.block_prefetch_tokens = std::atoll(next("--block-prefetch-tokens"));
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -14407,10 +14410,10 @@ int main(int argc, char** argv) {
 #endif
         if (!o.block_dir.empty()) {
             if (!stages.empty() || o.prompt_cache <= 0 || o.replay_tokens < 0 || o.block_states < 0 ||
-                (o.batch > 0 && use_mtp)) {
+                o.block_prefetch_tokens < 0 || (o.batch > 0 && use_mtp)) {
                 std::fprintf(stderr, "strata serve: --block-cache needs one GPU (no layer split), the prompt cache "
-                                     "(--prompt-cache > 0) and, with --batch, no draft layer (--mtp); --replay-tokens and "
-                                     "--block-states take 0 or more\n");
+                                     "(--prompt-cache > 0) and, with --batch, no draft layer (--mtp); --replay-tokens, "
+                                     "--block-states and --block-prefetch-tokens take 0 or more\n");
                 return 2;
             }
             strata::kvc::BlockCacheOptions bo;
@@ -14457,6 +14460,14 @@ int main(int argc, char** argv) {
                                  "token's rows, %d anchors; parked conversations off\n", o.block_dir.c_str(),
                          (long long) o.block_mib, (long long) o.block_disk_mib, (long long) o.replay_tokens,
                          blocks->row_bytes(), o.block_states);
+            // --block-prefetch-tokens: whole blocks only (fewer than 128 tokens ask for none)
+            const int64_t prefetch_blocks = o.block_prefetch_tokens / strata::program::BlockTrack::kGrain;
+            if (prefetch_blocks > 0) {
+                blocks->set_prefetch_blocks((size_t) prefetch_blocks);
+                std::fprintf(stderr, "strata serve: block cache: after each request, up to %lld blocks (%lld tokens) below the "
+                                     "sequence's last whole block go to RAM (--block-prefetch-tokens)\n",
+                             (long long) prefetch_blocks, (long long) (prefetch_blocks * strata::program::BlockTrack::kGrain));
+            }
         }
 #endif
         // The park pools (park_pool_policy.hpp): memory held idle between parks so a park does not pay the first touch of fresh pages.
